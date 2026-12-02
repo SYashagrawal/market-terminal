@@ -2,6 +2,8 @@
 import math,time,threading,copy,os
 from providers import catalog,get,DELTA,KITE,kite_headers
 import journal
+from collections import Counter
+import alerts
 from fastapi import HTTPException
 
 def num(x):
@@ -26,6 +28,7 @@ def extra_gates(s,q,kind):
         gates['Funding not excessively adverse']=math.isfinite(funding) and funding*side<=.05
     s['votes'].update(gates);s['failed']=[k for k,v in s['votes'].items() if not v];s['score']=sum(s['votes'].values())
     s['estimated_round_trip_cost_R']=cost/risk
+    s['net_reward_risk']=(3-cost/risk)/(1+cost/risk)
     if not all(gates.values()):s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None)
 
 def prefilter(kind):
@@ -58,32 +61,35 @@ def update(**kwargs):
 def start(kind,interval,evaluate):
     with _lock:
         if _state.get('state')=='running':return copy.deepcopy(_state)
-        _state.clear();_state.update(state='running',market=kind,interval=interval,progress={},errors=[],results=[],started=time.time())
+        _state.clear();_state.update(state='running',market=kind,interval=interval,progress={},errors=[],results=[],rejections={},watchlist=[],started=time.time())
     threading.Thread(target=run,args=(kind,interval,evaluate),daemon=True).start();return status()
 
 def run(kind,interval,evaluate):
     try:
-        candidates=[]; progress={};errors=[]; occupied={(r['kind'],r['symbol'],r['exchange']) for r in journal.list_rows() if r['status'] in ('PENDING','OPEN') or (r.get('actual') and r['actual'].get('exit') is None)}
+        candidates=[]; progress={};errors=[]; rejects=Counter(); near=[]; occupied={(r['kind'],r['symbol'],r['exchange']) for r in journal.list_rows() if r['status'] in ('PENDING','OPEN') or (r.get('actual') and r['actual'].get('exit') is None)}
         for k in (['crypto','stock'] if kind=='both' else [kind]):
             try:rows,eligible,missing=prefilter(k)
             except Exception as e:errors.append(k+': '+str(getattr(e,'detail','market data unavailable')));continue
-            cap=max(1,min(100,int(os.getenv('SCAN_MAX_PER_MARKET','30')))); chosen=[p for _,p in eligible if (k,p['symbol'],p['exchange']) not in occupied][:cap]
-            progress[k]={'catalog':len(rows),'missing_quotes':missing,'liquid':len(eligible),'deep_scan_planned':len(chosen),'checked':0,'failed':0};update(progress=copy.deepcopy(progress),errors=errors[:])
+            cap=max(0,int(os.getenv('SCAN_MAX_PER_MARKET','0'))); chosen=[p for _,p in eligible if (k,p['symbol'],p['exchange']) not in occupied]; available=len(chosen); chosen=chosen[:cap] if cap else chosen
+            progress[k]={'catalog':len(rows),'missing_quotes':missing,'liquid':len(eligible),'deep_scan_planned':len(chosen),'checked':0,'failed':0,'eligible_unoccupied':available};update(progress=copy.deepcopy(progress),errors=errors[:])
             for p in chosen:
                 try:
                     d=evaluate(p['symbol'],p['exchange'],k,interval,record=False,include_context=False)
                     if d['signal']['direction']!='WAIT':candidates.append((k,d))
-                except Exception:progress[k]['failed']+=1
-                progress[k]['checked']+=1;update(progress=copy.deepcopy(progress))
+                    else:
+                        reasons=d['signal'].get('failed') or ['Other qualification gate']; rejects.update(reasons); near.append({'symbol':p['symbol'],'exchange':p['exchange'],'failed':reasons}); near.sort(key=lambda x:len(x['failed'])); near=near[:10]
+                except Exception:progress[k]['failed']+=1; rejects['Data/analysis unavailable']+=1
+                progress[k]['checked']+=1;update(progress=copy.deepcopy(progress),rejections=dict(rejects),watchlist=near[:])
                 time.sleep(.12)
         # Lower estimated friction first; re-fetch quote/context before publication.
         candidates.sort(key=lambda item:item[1]['signal'].get('estimated_round_trip_cost_R',1))
-        for k,d in candidates[:5]:
+        for k,d in candidates:
             try:
                 fresh=evaluate(d['symbol'],d['exchange'],k,interval,record=False,include_context=True);s=fresh['signal']
-                if s['direction']=='WAIT':continue
+                if s['direction']=='WAIT':
+                    rejects.update(s.get('failed') or ['Final revalidation failed']);continue
                 if any(r['kind']==k and r['symbol']==d['symbol'] and r['exchange']==d['exchange'] and (r['status'] in ('PENDING','OPEN') or (r.get('actual') and r['actual'].get('exit') is None)) for r in journal.list_rows()):continue
-                tid=journal.record(k,d['symbol'],d['exchange'],interval,s,fresh['as_of']);update(results=[{'kind':k,'symbol':d['symbol'],'exchange':d['exchange'],'signal':s,'warnings':fresh['warnings'],'as_of':fresh['as_of'],'trade_id':tid}]);break
+                tid=journal.record(k,d['symbol'],d['exchange'],interval,s,fresh['as_of']);t={'kind':k,'symbol':d['symbol'],'exchange':d['exchange'],'signal':s,'warnings':fresh['warnings'],'as_of':fresh['as_of'],'trade_id':tid}; update(results=[t]); update(notification=alerts.signal(t));break
             except Exception:errors.append(d['symbol']+': final verification unavailable')
-        update(state='done',errors=errors,finished=time.time(),qualified_before_recheck=len(candidates))
+        update(state='done',errors=errors,finished=time.time(),qualified_before_recheck=len(candidates),rejections=dict(rejects),watchlist=near[:])
     except Exception:update(state='error',errors=['Scan interrupted; no reliable conclusion'],finished=time.time())
