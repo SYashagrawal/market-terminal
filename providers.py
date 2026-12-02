@@ -1,10 +1,17 @@
-import os,time,io
+import os,time,io,threading
 from functools import lru_cache
 import requests,pandas as pd
 from fastapi import HTTPException
 DELTA='https://api.india.delta.exchange/v2'; KITE='https://api.kite.trade'; TD='https://api.twelvedata.com'
 SECONDS={'5min':300,'15min':900,'1h':3600,'1day':86400}
+_rate_lock=threading.Lock()
+_last={}
 def get(url,params=None,headers=None,csv=False):
+    if url.startswith(KITE):
+        group='quote' if url==KITE+'/quote' else 'history' if '/historical/' in url else 'other'
+        with _rate_lock:
+            time.sleep(max(0, _last.get(group,0)+({'quote':1.05,'history':.36,'other':.1}[group])-time.monotonic()))
+            _last[group]=time.monotonic()
     try:
         r=requests.get(url,params=params,headers=headers,timeout=15); r.raise_for_status()
         if csv:return r.text
@@ -22,9 +29,9 @@ def catalog(kind,bucket):
     if kind=='crypto':
         after=None; seen=set()
         while True:
-            raw=get(DELTA+'/products',{'page_size':100,**({'after':after} if after else {})})
+            raw=get(DELTA+'/products',{'page_size':100,'contract_types':'perpetual_futures',**({'after':after} if after else {})})
             for p in raw['result']:
-                if p.get('state')=='live':out.append(dict(symbol=p['symbol'],name=p.get('description',p['symbol']),exchange='DELTA',type=p.get('contract_type',''),tick=p.get('tick_size'),contract=p.get('contract_value')))
+                if p.get('state')=='live' and p.get('contract_type')=='perpetual_futures':out.append(dict(symbol=p['symbol'],name=p.get('description',p['symbol']),exchange='DELTA',type=p.get('contract_type',''),tick=p.get('tick_size'),contract=p.get('contract_value')))
             after=(raw.get('meta') or {}).get('after')
             if not after:break
             if after in seen:raise HTTPException(502,'Repeated catalog cursor')
@@ -32,7 +39,7 @@ def catalog(kind,bucket):
     elif kind=='stock':
         d=pd.read_csv(io.StringIO(get(KITE+'/instruments',headers=kite_headers(),csv=True))).fillna('')
         for p in d.to_dict('records'):
-            if p['exchange'] in ('NSE','BSE','NFO','BFO'):out.append(dict(symbol=p['tradingsymbol'],name=p['name'],exchange=p['exchange'],type=p['instrument_type'],token=int(p['instrument_token']),tick=p['tick_size'],lot=p['lot_size']))
+            if p['exchange'] in ('NSE','BSE') and p['instrument_type']=='EQ':out.append(dict(symbol=p['tradingsymbol'],name=p['name'],exchange=p['exchange'],type=p['instrument_type'],token=int(p['instrument_token']),tick=p['tick_size'],lot=p['lot_size']))
     else:
         endpoint='forex_pairs' if kind=='forex' else 'commodities'
         raw=get(TD+'/'+endpoint,{'apikey':os.getenv('TWELVE_DATA_API_KEY','')})
