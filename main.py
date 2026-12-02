@@ -4,7 +4,10 @@ import requests,pandas as pd
 from fastapi import FastAPI,HTTPException,Query,Depends
 from fastapi.security import HTTPBasic,HTTPBasicCredentials
 from fastapi.responses import FileResponse
-from engine import indicators,signal,backtest
+from engine import indicators,strict_indicators,strict_signal,backtest
+from providers import catalog,instrument,native_bars,SECONDS,quote
+import journal
+from pydantic import BaseModel,Field
 app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None); security=HTTPBasic()
 def auth(c:HTTPBasicCredentials=Depends(security)):
     expected=os.getenv('APP_PASSWORD','')
@@ -65,9 +68,81 @@ def context(symbol,kind,exchange):
             raw=fetch('av',(('function','OVERVIEW'),('symbol',ticker)),int(time.time()/86400)); overview={k:raw.get(k) for k in ('Name','PERatio','ProfitMargin','QuarterlyRevenueGrowthYOY','ReturnOnEquityTTM','LatestQuarter')}; margin=float(overview['ProfitMargin']); growth=float(overview['QuarterlyRevenueGrowthYOY']); fundamental=1 if margin>0 and growth>0 else -1 if margin<0 and growth<0 else 0
         except (HTTPException,ValueError,TypeError): warnings.append('Equity fundamentals unavailable')
     return news,sentiment,fundamental,overview,warnings
+@app.get('/api/symbols')
+def symbols(kind:str=Query(pattern='^(crypto|stock|gold|forex)$'),_=Depends(auth)):
+    return catalog(kind,int(time.time()/3600))
+
+def market_bars(kind,symbol,exchange,interval):
+    if kind in ('crypto','stock'):return native_bars(kind,symbol,exchange,interval,int(time.time()/60))
+    return bars(symbol,exchange,interval)
+
 @app.get('/api/analyze')
-def analyze(symbol:str=Query('BTC/USD',pattern=r'^[A-Za-z0-9./:_-]{1,30}$'),exchange:str=Query('',max_length=30),kind:str=Query('crypto',pattern='^(crypto|stock|gold|forex)$'),interval:str=Query('15min',pattern='^(5min|15min|1h|1day)$'),_ = Depends(auth)):
-    symbol=symbol.upper(); d,meta=bars(symbol,exchange,interval); hi,_=bars(symbol,exchange,{'5min':'15min','15min':'1h','1h':'1day','1day':'1week'}[interval]); news,sent,fund,overview,warnings=context(symbol,kind,exchange); s=signal(indicators(d).iloc[-1],indicators(hi).iloc[-1],sent,fund)
-    age=(pd.Timestamp.now(tz='UTC')-d.datetime.iloc[-1]).total_seconds(); seconds={'5min':300,'15min':900,'1h':3600,'1day':86400}[interval]
-    if age>seconds*3 or age<0: warnings.append('Candles stale or market closed; signal suppressed'); s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None)
-    return {'symbol':symbol,'exchange':meta.get('exchange',exchange),'currency':meta.get('currency'),'as_of':str(d.datetime.iloc[-1]),'age_seconds':int(age),'data_status':'Provider REST snapshot; real-time entitlement not verified','signal':s,'news':news,'fundamentals':overview,'warnings':warnings,'backtest':backtest(d),'candles':[{'time':str(r.datetime),'close':float(r.close)} for r in d.tail(100).itertuples()]}
+def analyze(symbol:str=Query('BTCUSD',pattern=r'^[A-Za-z0-9./:_&-]{1,80}$'),exchange:str=Query('',max_length=30),kind:str=Query('crypto',pattern='^(crypto|stock|gold|forex)$'),interval:str=Query('15min',pattern='^(5min|15min|1h|1day)$'),_ = Depends(auth)):
+    symbol=symbol.upper(); p=instrument(kind,symbol,exchange); d,meta=market_bars(kind,symbol,exchange,interval); hi,_=market_bars(kind,symbol,exchange,{'5min':'15min','15min':'1h','1h':'1day','1day':'1day'}[interval]); news,sent,fund,overview,warnings=context(symbol.replace('USD','/USD') if kind=='crypto' and symbol.endswith('USD') else symbol,kind,exchange)
+    s=strict_signal(strict_indicators(d).iloc[-1],strict_indicators(hi).iloc[-1],sent,fund,kind,p.get('tick'))
+    age=(pd.Timestamp.now(tz='UTC')-d.datetime.iloc[-1]).total_seconds(); seconds=SECONDS[interval]
+    # No daily signal without independent higher timeframe; no missing-context signal.
+    if age>seconds*2.2 or age<seconds or interval=='1day':
+        warnings.append('Signal suppressed: stale/incomplete data or daily higher timeframe unavailable' ); s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None)
+    if sent is None: warnings.append('Asset-specific news unavailable; technical setup only, not fully validated')
+    if kind=='stock' and fund is None: warnings.append('Indian equity fundamentals unavailable; technical setup only')
+    snapshot=None
+    if kind in ('crypto','stock'):
+        try:
+            snapshot=quote(kind,symbol,exchange); bid=snapshot['bid']; ask=snapshot['ask']; mid=(bid+ask)/2
+            qok=bool(0<bid<=ask and 0<=time.time()-snapshot['timestamp']<=90 and (ask-bid)/mid<=.0015 and abs(mid-float(d.close.iloc[-1]))<=.5*s['atr'])
+        except (HTTPException,KeyError,ValueError,TypeError,IndexError,ZeroDivisionError):qok=False
+        s['votes']['Fresh narrow-spread quote near entry']=qok
+        if not qok:
+            s['failed'].append('Fresh narrow-spread quote near entry'); s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None); warnings.append('Quote missing, stale, wide spread or price moved too far')
+        s['score']=sum(s['votes'].values())
+    journal.advance(kind,symbol,exchange,interval,d,seconds)
+    trade_id=journal.record(kind,symbol,exchange,interval,s,str(d.datetime.iloc[-1]))
+    return {'symbol':symbol,'exchange':exchange,'currency':meta.get('currency'),'as_of':str(d.datetime.iloc[-1]),'age_seconds':int(age),'data_status':'Completed REST candles; not live executable quotes','signal':s,'news':news,'fundamentals':overview,'warnings':warnings,'backtest':backtest(d),'trade_id':trade_id,'quote':snapshot,'leverage':3 if kind=='crypto' else 1,'candles':[{'time':str(r.datetime),'close':float(r.close)} for r in d.tail(100).itertuples()]}
+
+@app.get('/api/journal')
+def history(_=Depends(auth)):
+    rows=journal.list_rows(); resolved=[r for r in rows if r['status'] in ('TARGET','STOP')]; return {'trades':rows,'summary':{'signals':len(rows),'targets':sum(r['status']=='TARGET' for r in rows),'stops':sum(r['status']=='STOP' for r in rows),'resolved_win_rate_pct':round(100*sum(r['status']=='TARGET' for r in resolved)/len(resolved),2) if resolved else None,'gross_R':round(sum(r['result_R'] for r in resolved),3),'manual_execution_records':sum(r['actual'] is not None for r in rows)}}
+@app.post('/api/journal/refresh')
+def refresh(_=Depends(auth)):
+    errors=[]; keys={(r['kind'],r['symbol'],r['exchange'],r['interval']) for r in journal.list_rows() if r['status'] in ('PENDING','OPEN')}
+    for k,s,e,i in sorted(keys)[:20]:
+        try:d,_=market_bars(k,s,e,i);journal.advance(k,s,e,i,d,SECONDS[i])
+        except Exception:errors.append(f'{s}: data unavailable')
+    return {'errors':errors,'remaining_groups':max(0,len(keys)-20)}
+class Execution(BaseModel):
+    entry:float=Field(gt=0,allow_inf_nan=False)
+    exit:float|None=Field(default=None,gt=0,allow_inf_nan=False)
+    notes:str=Field(default='',max_length=500)
+@app.post('/api/journal/{id}/actual')
+def execution(id:str,body:Execution,_=Depends(auth)):
+    r=journal.actual(id,body.entry,body.exit,body.notes)
+    if not r:raise HTTPException(404,'Signal not found')
+    return r
+
+@app.post('/api/positions/review')
+def positions_review(_=Depends(auth)):
+    from monitor import review
+    rows=[r for r in journal.list_rows() if r.get('actual') and r['actual'].get('exit') is None]
+    results=[]
+    for r in rows[:10]:
+        k,s,e,i=(r[x] for x in ('kind','symbol','exchange','interval'))
+        try:
+            if k not in ('crypto','stock'):raise ValueError('No executable quote source for this market')
+            q=quote(k,s,e); bid,ask=q['bid'],q['ask']; age=time.time()-q['timestamp']
+            if not (0<bid<=ask and 0<=age<=90):raise ValueError('Stale or invalid quote')
+            price=bid if r['direction']=='LONG' else ask
+            v=review(r,price)
+            if v['action']!='EXIT':
+                try:
+                    d,_=market_bars(k,s,e,i); h,_=market_bars(k,s,e,{'5min':'15min','15min':'1h','1h':'1day','1day':'1day'}[i]); now=pd.Timestamp.now(tz='UTC'); hi={'5min':'15min','15min':'1h','1h':'1day','1day':'1day'}[i]
+                    if i=='1day' or not SECONDS[i]<=(now-d.datetime.iloc[-1]).total_seconds()<=2.2*SECONDS[i] or not SECONDS[hi]<=(now-h.datetime.iloc[-1]).total_seconds()<=2.2*SECONDS[hi]:raise ValueError('Stale or non-independent trend data')
+                    _,sent,_,_,_=context(s.replace('USD','/USD') if k=='crypto' and s.endswith('USD') else s,k,e)
+                    v=review(r,price,strict_indicators(d),strict_indicators(h),sent)
+                except Exception:pass # preserve explicit UNAVAILABLE result
+            v['quote_age_seconds']=round(age,1)
+        except Exception:
+            v={'action':'UNAVAILABLE','reasons':['Fresh executable-side quote unavailable; check broker directly'],'price':None,'unrealized_R':None,'stop':r['stop'],'target':r['target']}
+        v['checked_at']=time.time();v['id']=r['id'];v['symbol']=s
+        if journal.store_review(r['id'],r['actual'],v):results.append(v)
+    return {'positions':results,'remaining':max(0,len(rows)-10)}
