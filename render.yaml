@@ -15,3 +15,7 @@ services:
         sync: false
       - key: APP_PASSWORD
         generateValue: true
+      - key: KITE_API_KEY
+        sync: false
+      - key: KITE_ACCESS_TOKEN
+        sync: false
