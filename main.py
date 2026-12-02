@@ -78,11 +78,15 @@ def market_bars(kind,symbol,exchange,interval):
 
 @app.get('/api/analyze')
 def analyze(symbol:str=Query('BTCUSD',pattern=r'^[A-Za-z0-9./:_&-]{1,80}$'),exchange:str=Query('',max_length=30),kind:str=Query('crypto',pattern='^(crypto|stock|gold|forex)$'),interval:str=Query('15min',pattern='^(5min|15min|1h|1day)$'),_ = Depends(auth)):
-    symbol=symbol.upper(); p=instrument(kind,symbol,exchange); d,meta=market_bars(kind,symbol,exchange,interval); hi,_=market_bars(kind,symbol,exchange,{'5min':'15min','15min':'1h','1h':'1day','1day':'1day'}[interval]); news,sent,fund,overview,warnings=context(symbol.replace('USD','/USD') if kind=='crypto' and symbol.endswith('USD') else symbol,kind,exchange)
+    return evaluate(symbol,exchange,kind,interval)
+
+def evaluate(symbol,exchange,kind,interval,record=True,include_context=True):
+    symbol=symbol.upper(); p=instrument(kind,symbol,exchange); d,meta=market_bars(kind,symbol,exchange,interval); hi,_=market_bars(kind,symbol,exchange,{'5min':'15min','15min':'1h','1h':'1day','1day':'1day'}[interval]); news,sent,fund,overview,warnings=context(symbol.replace('USD','/USD') if kind=='crypto' and symbol.endswith('USD') else symbol,kind,exchange) if include_context else ([],None,None,{},[])
     s=strict_signal(strict_indicators(d).iloc[-1],strict_indicators(hi).iloc[-1],sent,fund,kind,p.get('tick'))
     age=(pd.Timestamp.now(tz='UTC')-d.datetime.iloc[-1]).total_seconds(); seconds=SECONDS[interval]
     # No daily signal without independent higher timeframe; no missing-context signal.
-    if age>seconds*2.2 or age<seconds or interval=='1day':
+    hi_seconds=SECONDS[{'5min':'15min','15min':'1h','1h':'1day','1day':'1day'}[interval]]; hi_age=(pd.Timestamp.now(tz='UTC')-hi.datetime.iloc[-1]).total_seconds()
+    if age>seconds*2.2 or age<seconds or not hi_seconds<=hi_age<=2.2*hi_seconds or interval=='1day':
         warnings.append('Signal suppressed: stale/incomplete data or daily higher timeframe unavailable' ); s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None)
     if sent is None: warnings.append('Asset-specific news unavailable; technical setup only, not fully validated')
     if kind=='stock' and fund is None: warnings.append('Indian equity fundamentals unavailable; technical setup only')
@@ -96,9 +100,14 @@ def analyze(symbol:str=Query('BTCUSD',pattern=r'^[A-Za-z0-9./:_&-]{1,80}$'),exch
         if not qok:
             s['failed'].append('Fresh narrow-spread quote near entry'); s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None); warnings.append('Quote missing, stale, wide spread or price moved too far')
         s['score']=sum(s['votes'].values())
-    journal.advance(kind,symbol,exchange,interval,d,seconds)
-    trade_id=journal.record(kind,symbol,exchange,interval,s,str(d.datetime.iloc[-1]))
-    return {'symbol':symbol,'exchange':exchange,'currency':meta.get('currency'),'as_of':str(d.datetime.iloc[-1]),'age_seconds':int(age),'data_status':'Completed REST candles; not live executable quotes','signal':s,'news':news,'fundamentals':overview,'warnings':warnings,'backtest':backtest(d),'trade_id':trade_id,'quote':snapshot,'leverage':3 if kind=='crypto' else 1,'candles':[{'time':str(r.datetime),'close':float(r.close)} for r in d.tail(100).itertuples()]}
+    if s['direction']!='WAIT' and snapshot:
+        from scanner import extra_gates
+        extra_gates(s,snapshot,kind)
+    trade_id=None
+    if record:
+        journal.advance(kind,symbol,exchange,interval,d,seconds)
+        trade_id=journal.record(kind,symbol,exchange,interval,s,str(d.datetime.iloc[-1]))
+    return {'symbol':symbol,'exchange':exchange,'currency':meta.get('currency'),'as_of':str(d.datetime.iloc[-1]),'age_seconds':int(age),'data_status':'Completed REST candles; not live executable quotes','signal':s,'news':news,'fundamentals':overview,'warnings':warnings,'backtest':backtest(d) if record else None,'trade_id':trade_id,'quote':snapshot,'leverage':3 if kind=='crypto' else 1,'candles':[{'time':str(r.datetime),'close':float(r.close)} for r in d.tail(100).itertuples()]}
 
 @app.get('/api/journal')
 def history(_=Depends(auth)):
@@ -146,3 +155,12 @@ def positions_review(_=Depends(auth)):
         v['checked_at']=time.time();v['id']=r['id'];v['symbol']=s
         if journal.store_review(r['id'],r['actual'],v):results.append(v)
     return {'positions':results,'remaining':max(0,len(rows)-10)}
+
+@app.post('/api/scan')
+def start_scan(kind:str=Query('crypto',pattern='^(crypto|stock|both)$'),interval:str=Query('15min',pattern='^(5min|15min|1h)$'),_=Depends(auth)):
+    from scanner import start
+    return start(kind,interval,evaluate)
+@app.get('/api/scan')
+def scan_status(_=Depends(auth)):
+    from scanner import status
+    return status()
