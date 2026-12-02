@@ -26,6 +26,7 @@ def record(kind,symbol,exchange,interval,s,stamp):
     return key
 def advance(kind,symbol,exchange,interval,d,seconds):
     with db() as c:
+        c.execute('BEGIN IMMEDIATE')
         for x in list(c.execute('SELECT payload FROM journal')):
             r=json.loads(x[0]);
             if (r['kind'],r['symbol'],r['exchange'],r['interval'])!=(kind,symbol,exchange,interval) or r['status'] not in ('PENDING','OPEN'):continue
@@ -50,6 +51,7 @@ def advance(kind,symbol,exchange,interval,d,seconds):
             save(c,r)
 def actual(id,entry,exit,notes):
     with db() as c:
+        c.execute('BEGIN IMMEDIATE')
         x=c.execute('SELECT payload FROM journal WHERE id=?',(id,)).fetchone()
         if not x:return None
         r=json.loads(x[0]);side=1 if r['direction']=='LONG' else -1; risk=abs(r['entry']-r['stop']); previous=r.get('actual') or {}; r['actual']={'confirmed_at':previous.get('confirmed_at',time.time()) if previous.get('entry')==entry and previous.get('exit') is None else time.time(),'entry':entry,'exit':exit,'notes':notes,'source':'MANUAL_UNVERIFIED','entry_deviation_R':side*(entry-r['entry'])/risk,'gross_R':side*(exit-entry)/risk if exit is not None else None,'entry_matches_plan':abs(entry-r['entry'])<=risk*.05,'exit_matches_target':abs(exit-r['target'])<=risk*.05 if exit is not None else None,'exit_matches_stop':abs(exit-r['stop'])<=risk*.05 if exit is not None else None};save(c,r);return r
