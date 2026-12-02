@@ -87,7 +87,7 @@ def evaluate(symbol,exchange,kind,interval,record=True,include_context=True):
     # No daily signal without independent higher timeframe; no missing-context signal.
     hi_seconds=SECONDS[{'5min':'15min','15min':'1h','1h':'1day','1day':'1day'}[interval]]; hi_age=(pd.Timestamp.now(tz='UTC')-hi.datetime.iloc[-1]).total_seconds()
     if age>seconds*2.2 or age<seconds or not hi_seconds<=hi_age<=2.2*hi_seconds or interval=='1day':
-        warnings.append('Signal suppressed: stale/incomplete data or daily higher timeframe unavailable' ); s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None)
+        s['votes']['Fresh completed candles']=False; s['failed'].append('Fresh completed candles'); warnings.append('Signal suppressed: stale/incomplete data or daily higher timeframe unavailable' ); s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None)
     if sent is None: warnings.append('Asset-specific news unavailable; technical setup only, not fully validated')
     if kind=='stock' and fund is None: warnings.append('Indian equity fundamentals unavailable; technical setup only')
     snapshot=None
@@ -153,7 +153,11 @@ def positions_review(_=Depends(auth)):
         except Exception:
             v={'action':'UNAVAILABLE','reasons':['Fresh executable-side quote unavailable; check broker directly'],'price':None,'unrealized_R':None,'stop':r['stop'],'target':r['target']}
         v['checked_at']=time.time();v['id']=r['id'];v['symbol']=s
-        if journal.store_review(r['id'],r['actual'],v):results.append(v)
+        if journal.store_review(r['id'],r['actual'],v):
+            results.append(v)
+            if v['action']=='EXIT':
+                import alerts
+                alerts.notify('exit:'+r['id']+':'+str(r['actual']['confirmed_at']),f"Market Terminal | EXIT review: {s}\n"+'; '.join(v['reasons'])+'\nCheck broker immediately; no order placed.')
     return {'positions':results,'remaining':max(0,len(rows)-10)}
 
 @app.post('/api/scan')
@@ -164,3 +168,35 @@ def start_scan(kind:str=Query('crypto',pattern='^(crypto|stock|both)$'),interval
 def scan_status(_=Depends(auth)):
     from scanner import status
     return status()
+
+# Single-process scheduler. Runs only while the hosting process is alive.
+import threading, scanner, alerts
+_scheduler_stop=threading.Event()
+_scheduler_state={'last_cycle':None,'last_error':None}
+def scheduler_loop():
+    next_scan=0; next_review=0; next_refresh=0
+    while not _scheduler_stop.wait(2):
+        now=time.monotonic()
+        try:
+            if now>=next_review:
+                next_review=now+60; positions_review()
+            if now>=next_refresh:
+                next_refresh=now+300; refresh()
+            if now>=next_scan and scanner.status().get('state')!='running':
+                next_scan=now+300
+                kind=os.getenv('AUTO_SCAN_MARKET','crypto'); interval=os.getenv('AUTO_SCAN_INTERVAL','15min')
+                if kind not in ('crypto','stock','both') or interval not in ('5min','15min','1h'):raise ValueError('Invalid scheduler settings')
+                scanner.start(kind,interval,evaluate);_scheduler_state.update(last_cycle=time.time(),last_error=None)
+        except Exception:_scheduler_state['last_error']='Scheduled task failed; check data credentials and settings'
+@app.on_event('startup')
+def launch_scheduler():
+    if os.getenv('AUTO_SCAN_ENABLED','false').lower()=='true':
+        _scheduler_stop.clear();threading.Thread(target=scheduler_loop,daemon=True).start()
+@app.on_event('shutdown')
+def stop_scheduler():_scheduler_stop.set()
+@app.get('/api/automation')
+def automation(_=Depends(auth)):
+    return {'enabled':os.getenv('AUTO_SCAN_ENABLED','false').lower()=='true','market':os.getenv('AUTO_SCAN_MARKET','crypto'),'telegram_configured':alerts.configured(),**_scheduler_state}
+@app.post('/api/telegram/test')
+def test_telegram(_=Depends(auth)):
+    return {'sent':alerts.send('Market Terminal V5: Telegram connection test. No trade signal.')}
