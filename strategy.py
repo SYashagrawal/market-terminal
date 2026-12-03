@@ -3,7 +3,6 @@ import math, os
 import numpy as np
 import pandas as pd
 from engine import strict_indicators
-from scalp import levels, plan
 
 def features(df):
     d=strict_indicators(df); c=d.close
@@ -17,7 +16,7 @@ def features(df):
     d['two_close']=c.shift(2); d['two_high']=d.high.shift(2); d['two_low']=d.low.shift(2)
     return d
 
-def decide(r,h,sentiment=None,fundamental=None,kind='crypto',tick=None,mode='intraday'):
+def decide(r,h,sentiment=None,fundamental=None,kind='crypto',tick=None):
     p,a=float(r.close),float(r.atr); choices=[]
     minimum=max(6,min(10,int(os.getenv('SIGNAL_MIN_TESTS','6'))))
     for side in ([1] if kind=='stock' else [1,-1]):
@@ -30,7 +29,10 @@ def decide(r,h,sentiment=None,fundamental=None,kind='crypto',tick=None,mode='int
         pullback=(r.low<=r.ema20+.3*a if side==1 else r.high>=r.ema20-.3*a) and side*(p-r.ema20)>0 and side*(p-r.prev_close)>0
         directional=side*(p-r.open)>0 and side*(p-r.prev_close)>0
         rsi=(48<=r.rsi<=76 if side==1 else 24<=r.rsi<=52)
-        entry,risk,stop,target=levels(p,a,side,tick,mode)
+        entry=p; risk=.005*p if kind=='crypto' else 1.5*a
+        if tick and float(tick)>0 and math.isfinite(risk):
+            t=float(tick);entry=round(p/t)*t;risk=math.ceil(risk/t)*t
+        stop=entry-side*risk;target=entry+side*3*risk
         barrier=r.range_high if side==1 else r.range_low
         common={'Valid price levels':bool(math.isfinite(risk) and risk>0 and min(entry,stop,target)>0), 'Volatility acceptable':bool(p>0 and .001<=a/p<=.05), 'Not extended':bool(abs(p-r.ema20)<=3*a), 'Room to target':bool(side*(barrier-entry)<=0 or side*(barrier-target)>=0), 'News not opposing':bool(sentiment is None or sentiment*side>=-.1), 'Fundamentals not opposing':bool(fundamental is None or fundamental*side>=0)}
         strategies={
@@ -51,7 +53,6 @@ def decide(r,h,sentiment=None,fundamental=None,kind='crypto',tick=None,mode='int
         hard={'Valid price levels':common['Valid price levels'],
               'Finite technical inputs':all(math.isfinite(float(v)) for v in (p,a,r.ema20,r.ema50,h.ema20,h.ema50,r.macd,r.prev_macd,r.rsi,r.adx,r.volume_ratio,r.range_high,r.range_low,r.open,r.prev_close)),
               'Volatility within broad safety range':bool(p>0 and .0003<=a/p<=.10),
-              'Scalp stop covers normal volatility':mode=='intraday' or risk>=.75*a,
               'News not opposing':common['News not opposing'],
               'Fundamentals not opposing':common['Fundamentals not opposing']}
         for name,g in strategies.items():
@@ -67,7 +68,7 @@ def decide(r,h,sentiment=None,fundamental=None,kind='crypto',tick=None,mode='int
     choices.sort(key=lambda x:(x['ok'],x['n'],x['trigger'],x['specific']),reverse=True)
     x=choices[0]; ok=x['ok']; side=x['side']; n=x['n']; gates={**x['checks'],**x['hard']}
     failed=[k for k,v in gates.items() if not v]
-    return dict(trade_mode=mode,scalp_plan=plan(x['entry'],abs(x['entry']-x['stop']),side,mode) if ok else None,direction=('LONG' if side==1 else 'SHORT') if ok else 'WAIT',strategy=x['name'] if x['trigger'] else 'General technical candidate',entry=x['entry'] if ok else None,stop=x['stop'] if ok else None,target=x['target'] if ok else None,risk_reward=3 if ok else None,score=n,technical_score=n,technical_total=10,technical_score_pct=n*10,technical_checks=x['checks'],hard_checks=x['hard'],minimum_tests=minimum,market_trend=x['market_trend'],trend_alignment=x['alignment'],votes=gates,failed=failed,atr=a,rsi=float(r.rsi),regime='TRENDING' if r.adx>=25 else 'MIXED',strategy_matches=[v['name'] for v in choices if v['ok'] and v['trigger']],strategy_diagnostics={f"{v['name']}:{v['side']}":[k for k,b in v['checks'].items() if not b] for v in choices})
+    return dict(direction=('LONG' if side==1 else 'SHORT') if ok else 'WAIT',strategy=x['name'] if x['trigger'] else 'General technical candidate',entry=x['entry'] if ok else None,stop=x['stop'] if ok else None,target=x['target'] if ok else None,risk_reward=3 if ok else None,score=n,technical_score=n,technical_total=10,technical_score_pct=n*10,technical_checks=x['checks'],hard_checks=x['hard'],minimum_tests=minimum,market_trend=x['market_trend'],trend_alignment=x['alignment'],votes=gates,failed=failed,atr=a,rsi=float(r.rsi),regime='TRENDING' if r.adx>=25 else 'MIXED',strategy_matches=[v['name'] for v in choices if v['ok'] and v['trigger']],strategy_diagnostics={f"{v['name']}:{v['side']}":[k for k,b in v['checks'].items() if not b] for v in choices})
 
 def simulate(d, higher, seconds, hi_seconds, cost_bps=20,kind="crypto"):
     """Technical-only, chronological next-open simulation; no historical spread/news/funding."""
@@ -78,7 +79,7 @@ def simulate(d, higher, seconds, hi_seconds, cost_bps=20,kind="crypto"):
         if len(hh)<120:i+=1;continue
         s=decide(d.iloc[i],hh.iloc[-1],kind=kind); side={'LONG':1,'SHORT':-1,'WAIT':0}[s['direction']]
         if not side:i+=1;continue
-        entry=float(d.iloc[i+1].open); risk=abs(s['entry']-s['stop']); stop=entry-side*risk; target=entry+side*3*risk
+        entry=float(d.iloc[i+1].open); risk=.005*entry if kind=='crypto' else abs(s['entry']-s['stop']); stop=entry-side*risk; target=entry+side*3*risk
         if min(stop,target)<=0:i+=1;continue
         end=min(i+24,len(d)-1);out=float(d.iloc[end].close)
         for j in range(i+1,end+1):
