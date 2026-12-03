@@ -22,7 +22,7 @@ def record(kind,symbol,exchange,interval,s,stamp):
         for x in c.execute('SELECT payload FROM journal'):
             r=json.loads(x[0]);
             if (r['kind'],r['symbol'],r['exchange'],r['interval'])==(kind,symbol,exchange,interval) and r['status'] in ('PENDING','OPEN'):return r['id']
-        save(c,dict(id=key,kind=kind,symbol=symbol,exchange=exchange,interval=interval,created=time.time(),as_of=stamp,direction=s['direction'],entry=s['entry'],stop=s['stop'],target=s['target'],scalp_plan=s.get('scalp_plan'),estimated_cost_R=s.get('estimated_round_trip_cost_R',0),status='PENDING',result_R=None,actual=None,last_checked=None))
+        save(c,dict(id=key,kind=kind,symbol=symbol,exchange=exchange,interval=interval,created=time.time(),as_of=stamp,direction=s['direction'],entry=s['entry'],stop=s['stop'],target=s['target'],status='PENDING',result_R=None,actual=None,last_checked=None))
     return key
 def advance(kind,symbol,exchange,interval,d,seconds):
     with db() as c:
@@ -73,9 +73,6 @@ def store_review(id, expected, review):
         history=r.setdefault('position_reviews',[])
         if not history or history[-1]['action']!=review['action'] or history[-1]['reasons']!=review['reasons']:
             history.append(review);r['position_reviews']=history[-200:]
-        old=r.get('latest_review') or {}
-        for k in ('peak_R','suggested_stop'):
-            if review.get(k) is None and old.get(k) is not None:review[k]=old[k]
         r['latest_review']=review;save(c,r);return True
 
 
@@ -86,7 +83,7 @@ def partial(id,price,fraction,fill_id):
         c.execute('BEGIN IMMEDIATE'); x=c.execute('SELECT payload FROM journal WHERE id=?',(id,)).fetchone()
         if not x:return None
         r=json.loads(x[0]);a=r.get('actual')
-        if not a or not r.get('scalp_plan'):raise ValueError('Confirm scalp entry first')
+        if not a:raise ValueError('Confirm actual entry first')
         fills=a.setdefault('partials',[])
         for f in fills:
             if f['id']==fill_id:
