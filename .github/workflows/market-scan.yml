@@ -1,0 +1,86 @@
+name: Market Terminal V6
+on:
+  schedule:
+    - cron: '3-58/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Action
+        type: choice
+        options: [scan, test, confirm, close]
+        default: scan
+      trade_id:
+        description: Signal ID for confirm or close
+        type: string
+        required: false
+      fill_price:
+        description: Actual entry or exit price for confirm or close
+        type: string
+        required: false
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: market-terminal-v6
+  cancel-in-progress: false
+jobs:
+  scan:
+    if: github.event.repository.private == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
+      KITE_API_KEY: ${{ secrets.KITE_API_KEY }}
+      KITE_ACCESS_TOKEN: ${{ secrets.KITE_ACCESS_TOKEN }}
+      ALPHA_VANTAGE_API_KEY: ${{ secrets.ALPHA_VANTAGE_API_KEY }}
+      TWELVE_DATA_API_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
+      AUTO_SCAN_MARKET: ${{ vars.AUTO_SCAN_MARKET || 'crypto' }}
+      AUTO_SCAN_INTERVAL: ${{ vars.AUTO_SCAN_INTERVAL || '15min' }}
+      SCAN_MAX_PER_MARKET: ${{ vars.SCAN_MAX_PER_MARKET || '0' }}
+      SCAN_ROUND_TRIP_BPS: ${{ vars.SCAN_ROUND_TRIP_BPS || '20' }}
+      CRYPTO_EXTRA_BASES: ${{ vars.CRYPTO_EXTRA_BASES }}
+      JOURNAL_PATH: state/journal.sqlite3
+      JOB_MODE: ${{ inputs.mode || 'scan' }}
+      TRADE_ID: ${{ inputs.trade_id }}
+      FILL_PRICE: ${{ inputs.fill_price }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Restore journal from latest available completed run
+        id: restore
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          mkdir -p state output
+          # Find latest nonexpired journal artifact, including from failed runs.
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=market-journal&per_page=100" --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | last | .id // empty')
+          if [ -n "$id" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > /tmp/journal.zip
+            unzip -o /tmp/journal.zip -d state
+            test -f state/journal.sqlite3
+          fi
+      - name: Scan / test / record execution
+        run: python github_scan.py
+      - name: Save private journal
+        if: always() && steps.restore.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: market-journal
+          path: state/journal.sqlite3
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Save private dashboard report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: market-report
+          path: output/
+          if-no-files-found: ignore
+          retention-days: 3
