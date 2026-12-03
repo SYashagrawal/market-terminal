@@ -7,6 +7,7 @@ from fastapi.responses import FileResponse
 from engine import indicators,strict_indicators,strict_signal,backtest
 from providers import catalog,instrument,native_bars,SECONDS,quote
 import journal
+from strategy import features,decide,simulate
 from pydantic import BaseModel,Field
 app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None); security=HTTPBasic()
 def auth(c:HTTPBasicCredentials=Depends(security)):
@@ -81,13 +82,21 @@ def analyze(symbol:str=Query('BTCUSD',pattern=r'^[A-Za-z0-9./:_&-]{1,80}$'),exch
     return evaluate(symbol,exchange,kind,interval)
 
 def evaluate(symbol,exchange,kind,interval,record=True,include_context=True):
-    symbol=symbol.upper(); p=instrument(kind,symbol,exchange); d,meta=market_bars(kind,symbol,exchange,interval); hi,_=market_bars(kind,symbol,exchange,{'5min':'15min','15min':'1h','1h':'1day','1day':'1day'}[interval]); news,sent,fund,overview,warnings=context(symbol.replace('USD','/USD') if kind=='crypto' and symbol.endswith('USD') else symbol,kind,exchange) if include_context else ([],None,None,{},[])
-    s=strict_signal(strict_indicators(d).iloc[-1],strict_indicators(hi).iloc[-1],sent,fund,kind,p.get('tick'))
+    symbol=symbol.upper(); p=instrument(kind,symbol,exchange); d,meta=market_bars(kind,symbol,exchange,interval); hi,_=market_bars(kind,symbol,exchange,{'5min':'15min','15min':'1h','1h':'1day','1day':'1day'}[interval]); news,sent,fund,overview,warnings=context(symbol[:-3]+'/USD' if kind=='crypto' and symbol.endswith('USD') else symbol,kind,exchange) if include_context else ([],None,None,{},[])
+    s=decide(features(d).iloc[-1],features(hi).iloc[-1],sent,fund,kind,p.get('tick'))
     age=(pd.Timestamp.now(tz='UTC')-d.datetime.iloc[-1]).total_seconds(); seconds=SECONDS[interval]
     # No daily signal without independent higher timeframe; no missing-context signal.
     hi_seconds=SECONDS[{'5min':'15min','15min':'1h','1h':'1day','1day':'1day'}[interval]]; hi_age=(pd.Timestamp.now(tz='UTC')-hi.datetime.iloc[-1]).total_seconds()
     if age>seconds*2.2 or age<seconds or not hi_seconds<=hi_age<=2.2*hi_seconds or interval=='1day':
         s['votes']['Fresh completed candles']=False; s['failed'].append('Fresh completed candles'); warnings.append('Signal suppressed: stale/incomplete data or daily higher timeframe unavailable' ); s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None)
+    if kind=='stock':
+        from datetime import datetime,time as dt_time
+        from zoneinfo import ZoneInfo
+        now=datetime.now(ZoneInfo('Asia/Kolkata'))
+        if now.weekday()>=5 or not dt_time(9,30)<=now.time()<=dt_time(15,15):
+            s['votes']['Research session open']=False;s['failed'].append('Research session open');s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None)
+    if kind not in ('crypto','stock'):
+        s['votes']['Executable quote source']=False;s['failed'].append('Executable quote source');s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None)
     if sent is None: warnings.append('Asset-specific news unavailable; technical setup only, not fully validated')
     if kind=='stock' and fund is None: warnings.append('Indian equity fundamentals unavailable; technical setup only')
     snapshot=None
@@ -107,7 +116,7 @@ def evaluate(symbol,exchange,kind,interval,record=True,include_context=True):
     if record:
         journal.advance(kind,symbol,exchange,interval,d,seconds)
         trade_id=journal.record(kind,symbol,exchange,interval,s,str(d.datetime.iloc[-1]))
-    return {'symbol':symbol,'exchange':exchange,'currency':meta.get('currency'),'as_of':str(d.datetime.iloc[-1]),'age_seconds':int(age),'data_status':'Completed REST candles; not live executable quotes','signal':s,'news':news,'fundamentals':overview,'warnings':warnings,'backtest':backtest(d) if record else None,'trade_id':trade_id,'quote':snapshot,'leverage':3 if kind=='crypto' else 1,'candles':[{'time':str(r.datetime),'close':float(r.close)} for r in d.tail(100).itertuples()]}
+    return {'symbol':symbol,'exchange':exchange,'currency':meta.get('currency'),'as_of':str(d.datetime.iloc[-1]),'age_seconds':int(age),'data_status':'Completed REST candles; not live executable quotes','signal':s,'news':news,'fundamentals':overview,'warnings':warnings,'backtest':simulate(d,hi,seconds,hi_seconds, float(os.getenv('SCAN_ROUND_TRIP_BPS','20')),kind=kind) if record else None,'trade_id':trade_id,'quote':snapshot,'leverage':3 if kind=='crypto' else 1,'candles':[{'time':str(r.datetime),'close':float(r.close)} for r in d.tail(100).itertuples()]}
 
 @app.get('/api/journal')
 def history(_=Depends(auth)):
@@ -146,7 +155,7 @@ def positions_review(_=Depends(auth)):
                 try:
                     d,_=market_bars(k,s,e,i); h,_=market_bars(k,s,e,{'5min':'15min','15min':'1h','1h':'1day','1day':'1day'}[i]); now=pd.Timestamp.now(tz='UTC'); hi={'5min':'15min','15min':'1h','1h':'1day','1day':'1day'}[i]
                     if i=='1day' or not SECONDS[i]<=(now-d.datetime.iloc[-1]).total_seconds()<=2.2*SECONDS[i] or not SECONDS[hi]<=(now-h.datetime.iloc[-1]).total_seconds()<=2.2*SECONDS[hi]:raise ValueError('Stale or non-independent trend data')
-                    _,sent,_,_,_=context(s.replace('USD','/USD') if k=='crypto' and s.endswith('USD') else s,k,e)
+                    _,sent,_,_,_=context(s[:-3]+'/USD' if k=='crypto' and s.endswith('USD') else s,k,e)
                     v=review(r,price,strict_indicators(d),strict_indicators(h),sent)
                 except Exception:pass # preserve explicit UNAVAILABLE result
             v['quote_age_seconds']=round(age,1)
@@ -179,15 +188,19 @@ def scheduler_loop():
         now=time.monotonic()
         try:
             if now>=next_review:
-                next_review=now+60; positions_review()
+                next_review=now+60
+                try: positions_review()
+                except Exception as e: _scheduler_state['review_error']=type(e).__name__
             if now>=next_refresh:
-                next_refresh=now+300; refresh()
+                next_refresh=now+300
+                try: refresh()
+                except Exception as e: _scheduler_state['refresh_error']=type(e).__name__
             if now>=next_scan and scanner.status().get('state')!='running':
                 next_scan=now+300
                 kind=os.getenv('AUTO_SCAN_MARKET','crypto'); interval=os.getenv('AUTO_SCAN_INTERVAL','15min')
                 if kind not in ('crypto','stock','both') or interval not in ('5min','15min','1h'):raise ValueError('Invalid scheduler settings')
                 scanner.start(kind,interval,evaluate);_scheduler_state.update(last_cycle=time.time(),last_error=None)
-        except Exception:_scheduler_state['last_error']='Scheduled task failed; check data credentials and settings'
+        except Exception as e:_scheduler_state['last_error']='Scheduler: '+type(e).__name__
 @app.on_event('startup')
 def launch_scheduler():
     if os.getenv('AUTO_SCAN_ENABLED','false').lower()=='true':
@@ -199,4 +212,4 @@ def automation(_=Depends(auth)):
     return {'enabled':os.getenv('AUTO_SCAN_ENABLED','false').lower()=='true','market':os.getenv('AUTO_SCAN_MARKET','crypto'),'telegram_configured':alerts.configured(),**_scheduler_state}
 @app.post('/api/telegram/test')
 def test_telegram(_=Depends(auth)):
-    return {'sent':alerts.send('Market Terminal V5: Telegram connection test. No trade signal.')}
+    return {'sent':alerts.send('Market Terminal V6: Telegram connection test. No trade signal.')}
