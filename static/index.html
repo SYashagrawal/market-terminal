@@ -4,7 +4,45 @@ const $=id=>document.getElementById(id);let busy=false,last=null;const fmt=v=>v=
 let symbols=[],catalogSeq=0;function filterSymbols(){const q=$('search').value.toLowerCase(),selected=$('symbol').selectedOptions[0]?.dataset.key;$('symbol').replaceChildren();for(const p of symbols){if(!(p.symbol+' '+p.name+' '+p.exchange+' '+p.type).toLowerCase().includes(q))continue;const o=new Option(p.symbol+' · '+p.exchange+' · '+p.type+' · '+p.name,p.symbol);o.dataset.exchange=p.exchange;o.dataset.key=p.symbol+'|'+p.exchange;if(o.dataset.key===selected)o.selected=true;$('symbol').append(o)}$('exchange').value=$('symbol').selectedOptions[0]?.dataset.exchange||'';}
 async function loadSymbols(){let seq=++catalogSeq;symbols=[];filterSymbols();$('status').textContent='Loading instrument catalog…';try{const r=await fetch('/api/symbols?kind='+$('kind').value),d=await r.json();if(seq!==catalogSeq)return;if(!r.ok)throw Error(d.detail);symbols=d;filterSymbols();$('status').textContent=d.length+' instruments loaded. Search and select an instrument.'}catch(e){if(seq===catalogSeq)$('status').textContent=e.message}}
 $('kind').onchange=()=>{$('search').value='';loadSymbols()};$('search').oninput=filterSymbols;$('symbol').onchange=()=>{$('exchange').value=$('symbol').selectedOptions[0]?.dataset.exchange||''};
-async function loadJournal(){try{const r=await fetch('/api/journal'),d=await r.json();if(!r.ok)throw Error(d.detail);$('summary').textContent=JSON.stringify(d.summary,null,2);$('journal').replaceChildren();for(const t of d.trades){const box=document.createElement('section'),p=document.createElement('pre');p.textContent=JSON.stringify(t,null,2);box.append(p);const b=document.createElement('button');b.textContent=t.actual?.exit==null&&t.actual?'Update / confirm exit':'Confirm actual entry / execution';b.onclick=async()=>{const entry=prompt('Actual entry price',t.actual?.entry??t.entry);if(entry===null)return;const exit=prompt('Actual exit price (blank if open)');if(exit===null)return;const notes=prompt('Execution notes / broker order reference')||'';const res=await fetch('/api/journal/'+t.id+'/actual',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({entry:Number(entry),exit:exit.trim()?Number(exit):null,notes})});if(!res.ok)alert('Invalid execution record');else {loadJournal();reviewPositions()}};box.append(b);$('journal').append(box)}}catch(e){$('journalStatus').textContent=e.message}}
+async function loadJournal(){
+  try {
+    const r=await fetch('/api/journal',{cache:'no-store'}), d=await r.json();
+    if(!r.ok)throw Error(d.detail||'Journal unavailable');
+    $('summary').textContent=JSON.stringify(d.summary,null,2);
+    $('journal').replaceChildren();
+    for(const t of d.trades){
+      const box=document.createElement('section'),p=document.createElement('pre');
+      p.textContent=JSON.stringify(t,null,2);box.append(p);
+      const b=document.createElement('button');b.type='button';
+      b.textContent=t.actual?'Update / confirm exit':'Confirm actual entry / execution';
+      b.onclick=async()=>{
+        const entry=prompt('Actual entry price',t.actual?.entry??t.entry);if(entry===null)return;
+        const exit=prompt('Actual exit price (blank if open)',t.actual?.exit??'');if(exit===null)return;
+        const en=Number(entry),ex=exit.trim()?Number(exit):null;
+        if(!entry.trim()||!Number.isFinite(en)||en<=0||(ex!==null&&(!Number.isFinite(ex)||ex<=0))){alert('Enter valid positive prices.');return;}
+        const notes=prompt('Execution notes / broker order reference',t.actual?.notes??'');if(notes===null)return;
+        b.disabled=true;
+        try{
+          const current=await fetch('/api/journal',{cache:'no-store'});
+          if(!current.ok)throw Error('Unable to verify current journal. Execution not saved.');
+          const snapshot=await current.json();
+          if(!snapshot.trades.some(row=>row.id===t.id))throw Error('Signal no longer exists in the server journal. Refresh and check your broker. Do not create a replacement signal for an existing fill.');
+          const res=await fetch('/api/journal/'+encodeURIComponent(t.id)+'/actual',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({entry:en,exit:ex,notes})});
+          const data=await res.json().catch(()=>({}));
+          if(!res.ok){
+            if(res.status===404)throw Error(data.detail==='Signal not found'?'Signal missing from server journal. Execution not saved.':'Execution endpoint returned 404. Verify deployed main.py matches V6.1. Execution not saved.');
+            throw Error('Execution not saved (HTTP '+res.status+'): '+(typeof data.detail==='string'?data.detail:JSON.stringify(data.detail||'Unknown error')));
+          }
+          if(data.id!==t.id||!data.actual)throw Error('Server did not confirm execution record. Check journal before retrying.');
+          $('journalStatus').textContent='Execution record saved.';
+          await loadJournal();reviewPositions();
+        }catch(e){$('journalStatus').textContent=e.message;alert(e.message);await loadJournal();}
+        finally{b.disabled=false;}
+      };
+      box.append(b);$('journal').append(box);
+    }
+  }catch(e){$('journalStatus').textContent=e.message;}
+}
 $('refreshJournal').onclick=async()=>{$('journalStatus').textContent='Checking completed candles…';try{const r=await fetch('/api/journal/refresh',{method:'POST'}),d=await r.json();if(!r.ok)throw Error(d.detail);$('journalStatus').textContent=JSON.stringify(d);await loadJournal()}catch(e){$('journalStatus').textContent=e.message}};loadSymbols();loadJournal();
 let reviewing=false;async function reviewPositions(){if(reviewing)return;reviewing=true;$('positionStatus').textContent='Reviewing open positions…';try{let res=await fetch('/api/positions/review',{method:'POST'}),d=await res.json();if(!res.ok)throw Error(d.detail);$('positions').replaceChildren();for(const p of d.positions){let box=document.createElement('section'),h=document.createElement('h2'),body=document.createElement('pre');h.textContent=p.symbol+' — '+p.action;h.style.color=p.action==='EXIT'?'#ff9999':p.action==='HOLD'?'#70d6b0':'#e8edef';body.textContent=p.reasons.join('\n')+'\nPrice: '+fmt(p.price)+' | Unrealized R: '+fmt(p.unrealized_R)+'\nStop: '+fmt(p.stop)+' | Target: '+fmt(p.target)+'\nChecked: '+new Date(p.checked_at*1000).toLocaleString();box.append(h,body);$('positions').append(box)}$('positionStatus').textContent=d.positions.length+' positions reviewed'+(d.remaining?' | '+d.remaining+' not reviewed (limit 10)':'')+' | '+new Date().toLocaleTimeString();await loadJournal()}catch(e){$('positions').replaceChildren();$('positionStatus').textContent='UNAVAILABLE: '+e.message+' — check broker directly'}finally{reviewing=false}}$('reviewPositions').onclick=reviewPositions;setInterval(reviewPositions,60000);reviewPositions();
 
