@@ -7,6 +7,7 @@ from fastapi.responses import FileResponse
 from engine import indicators,strict_indicators,strict_signal,backtest
 from providers import catalog,instrument,native_bars,SECONDS,quote
 import journal
+from scalp import mode_for
 from strategy import features,decide,simulate
 from pydantic import BaseModel,Field
 app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None); security=HTTPBasic()
@@ -83,7 +84,7 @@ def analyze(symbol:str=Query('BTCUSD',pattern=r'^[A-Za-z0-9./:_&-]{1,80}$'),exch
 
 def evaluate(symbol,exchange,kind,interval,record=True,include_context=True):
     symbol=symbol.upper(); p=instrument(kind,symbol,exchange); d,meta=market_bars(kind,symbol,exchange,interval); hi,_=market_bars(kind,symbol,exchange,{'5min':'15min','15min':'1h','1h':'1day','1day':'1day'}[interval]); news,sent,fund,overview,warnings=context(symbol[:-3]+'/USD' if kind=='crypto' and symbol.endswith('USD') else symbol,kind,exchange) if include_context else ([],None,None,{},[])
-    s=decide(features(d).iloc[-1],features(hi).iloc[-1],sent,fund,kind,p.get('tick'))
+    s=decide(features(d).iloc[-1],features(hi).iloc[-1],sent,fund,kind,p.get('tick'),mode=mode_for(kind))
     age=(pd.Timestamp.now(tz='UTC')-d.datetime.iloc[-1]).total_seconds(); seconds=SECONDS[interval]
     # No daily signal without independent higher timeframe; no missing-context signal.
     hi_seconds=SECONDS[{'5min':'15min','15min':'1h','1h':'1day','1day':'1day'}[interval]]; hi_age=(pd.Timestamp.now(tz='UTC')-hi.datetime.iloc[-1]).total_seconds()
@@ -117,7 +118,11 @@ def evaluate(symbol,exchange,kind,interval,record=True,include_context=True):
     if record:
         journal.advance(kind,symbol,exchange,interval,d,seconds)
         trade_id=journal.record(kind,symbol,exchange,interval,s,str(d.datetime.iloc[-1]))
-    return {'symbol':symbol,'exchange':exchange,'currency':meta.get('currency'),'as_of':str(d.datetime.iloc[-1]),'age_seconds':int(age),'data_status':'Completed REST candles; not live executable quotes','signal':s,'news':news,'fundamentals':overview,'warnings':warnings,'backtest':simulate(d,hi,seconds,hi_seconds, float(os.getenv('SCAN_ROUND_TRIP_BPS','20')),kind=kind) if record else None,'trade_id':trade_id,'quote':snapshot,'leverage':3 if kind=='crypto' else 1,'candles':[{'time':str(r.datetime),'close':float(r.close)} for r in d.tail(100).itertuples()]}
+        if trade_id:
+            existing=next((r for r in journal.list_rows() if r['id']==trade_id),None)
+            if existing and (existing['entry']!=s['entry'] or existing['stop']!=s['stop'] or existing['target']!=s['target']):
+                trade_id=None;warnings.append('Existing journal signal has different levels; new analysis is not recorded. Manage existing signal separately.')
+    return {'symbol':symbol,'exchange':exchange,'currency':meta.get('currency'),'as_of':str(d.datetime.iloc[-1]),'age_seconds':int(age),'data_status':'Completed REST candles; not live executable quotes','signal':s,'news':news,'fundamentals':overview,'warnings':warnings,'backtest':simulate(d,hi,seconds,hi_seconds, float(os.getenv('SCAN_ROUND_TRIP_BPS','20')),kind=kind) if record and mode_for(kind)=='intraday' else {'scope':'Scalp partial-exit backtest not implemented; no performance estimate'} if record else None,'trade_id':trade_id,'quote':snapshot,'leverage':3 if kind=='crypto' else 1,'candles':[{'time':str(r.datetime),'close':float(r.close)} for r in d.tail(100).itertuples()]}
 
 @app.get('/api/journal')
 def history(_=Depends(auth)):
@@ -135,12 +140,29 @@ class Execution(BaseModel):
     notes:str=Field(default='',max_length=500)
 @app.post('/api/journal/{id}/actual')
 def execution(id:str,body:Execution,_=Depends(auth)):
-    r=journal.actual(id,body.entry,body.exit,body.notes)
+    try:r=journal.actual(id,body.entry,body.exit,body.notes)
+    except ValueError as e:raise HTTPException(409,str(e))
+    if not r:raise HTTPException(404,'Signal not found')
+    return r
+
+class PartialFill(BaseModel):
+    price:float=Field(gt=0,allow_inf_nan=False)
+    fraction:float=Field(gt=0,le=1,allow_inf_nan=False)
+    fill_id:str=Field(min_length=1,max_length=100)
+@app.post('/api/journal/{id}/partial')
+def partial_fill(id:str,body:PartialFill,_=Depends(auth)):
+    try:r=journal.partial(id,body.price,body.fraction,body.fill_id)
+    except ValueError as e:raise HTTPException(409,str(e))
     if not r:raise HTTPException(404,'Signal not found')
     return r
 
 @app.post('/api/positions/review')
 def positions_review(_=Depends(auth)):
+    if not _review_lock.acquire(blocking=False):return {'positions':[r['latest_review'] for r in journal.list_rows() if r.get('actual') and r['actual'].get('exit') is None and r.get('latest_review')], 'remaining':0,'busy':True}
+    try:return _positions_review()
+    finally:_review_lock.release()
+
+def _positions_review():
     from monitor import review
     rows=[r for r in journal.list_rows() if r.get('actual') and r['actual'].get('exit') is None]
     results=[]
@@ -152,11 +174,11 @@ def positions_review(_=Depends(auth)):
             if not (0<bid<=ask and 0<=age<=90):raise ValueError('Stale or invalid quote')
             price=bid if r['direction']=='LONG' else ask
             v=review(r,price)
-            if v['action']!='EXIT':
+            if v['action'] not in ('EXIT','BOOK'):
                 try:
-                    d,_=market_bars(k,s,e,i); h,_=market_bars(k,s,e,{'5min':'15min','15min':'1h','1h':'1day','1day':'1day'}[i]); now=pd.Timestamp.now(tz='UTC'); hi={'5min':'15min','15min':'1h','1h':'1day','1day':'1day'}[i]
+                    i='5min' if r.get('scalp_plan') else i; hi='1h' if r.get('scalp_plan') else {'5min':'15min','15min':'1h','1h':'1day','1day':'1day'}[i]; d,_=market_bars(k,s,e,i); h,_=market_bars(k,s,e,hi); now=pd.Timestamp.now(tz='UTC')
                     if i=='1day' or not SECONDS[i]<=(now-d.datetime.iloc[-1]).total_seconds()<=2.2*SECONDS[i] or not SECONDS[hi]<=(now-h.datetime.iloc[-1]).total_seconds()<=2.2*SECONDS[hi]:raise ValueError('Stale or non-independent trend data')
-                    _,sent,_,_,_=context(s[:-3]+'/USD' if k=='crypto' and s.endswith('USD') else s,k,e)
+                    sent=None # Fast monitoring does not repeatedly consume news quota.
                     v=review(r,price,strict_indicators(d),strict_indicators(h),sent)
                 except Exception:pass # preserve explicit UNAVAILABLE result
             v['quote_age_seconds']=round(age,1)
@@ -165,6 +187,9 @@ def positions_review(_=Depends(auth)):
         v['checked_at']=time.time();v['id']=r['id'];v['symbol']=s
         if journal.store_review(r['id'],r['actual'],v):
             results.append(v)
+            if v['action']=='BOOK':
+                import alerts
+                alerts.notify('book:'+r['id']+':'+str(round(v['booked_fraction']+v['book_due_fraction'],4)),f"Market Terminal V6.2 | {s} partial target reached\nReview booking {v['book_due_fraction']*100:.0f}% of original position at quote {v['price']:.10g}. Confirm actual fill in journal. No order placed.")
             if v['action']=='EXIT':
                 import alerts
                 alerts.notify('exit:'+r['id']+':'+str(r['actual']['confirmed_at']),f"Market Terminal | EXIT review: {s}\n"+'; '.join(v['reasons'])+'\nCheck broker immediately; no order placed.')
@@ -182,16 +207,18 @@ def scan_status(_=Depends(auth)):
 # Single-process scheduler. Runs only while the hosting process is alive.
 import threading, scanner, alerts
 _scheduler_stop=threading.Event()
+_review_lock=threading.Lock()
+def review_loop():
+    while not _scheduler_stop.is_set():
+        try:positions_review();_scheduler_state['review_error']=None
+        except Exception as e:_scheduler_state['review_error']=type(e).__name__
+        _scheduler_stop.wait(15)
 _scheduler_state={'last_cycle':None,'last_error':None}
 def scheduler_loop():
     next_scan=0; next_review=0; next_refresh=0
     while not _scheduler_stop.wait(2):
         now=time.monotonic()
         try:
-            if now>=next_review:
-                next_review=now+60
-                try: positions_review()
-                except Exception as e: _scheduler_state['review_error']=type(e).__name__
             if now>=next_refresh:
                 next_refresh=now+300
                 try: refresh()
@@ -205,7 +232,7 @@ def scheduler_loop():
 @app.on_event('startup')
 def launch_scheduler():
     if os.getenv('AUTO_SCAN_ENABLED','false').lower()=='true':
-        _scheduler_stop.clear();threading.Thread(target=scheduler_loop,daemon=True).start()
+        _scheduler_stop.clear();threading.Thread(target=scheduler_loop,daemon=True).start();threading.Thread(target=review_loop,daemon=True).start()
 @app.on_event('shutdown')
 def stop_scheduler():_scheduler_stop.set()
 @app.get('/api/automation')
@@ -213,4 +240,4 @@ def automation(_=Depends(auth)):
     return {'enabled':os.getenv('AUTO_SCAN_ENABLED','false').lower()=='true','market':os.getenv('AUTO_SCAN_MARKET','crypto'),'telegram_configured':alerts.configured(),**_scheduler_state}
 @app.post('/api/telegram/test')
 def test_telegram(_=Depends(auth)):
-    return {'sent':alerts.send('Market Terminal V6: Telegram connection test. No trade signal.')}
+    return {'sent':alerts.send('Market Terminal V6.2: Telegram connection test. No trade signal.')}
