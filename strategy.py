@@ -1,5 +1,5 @@
 """Independent, unvalidated research strategies. No probability or profit claims."""
-import math
+import math, os
 import numpy as np
 import pandas as pd
 from engine import strict_indicators
@@ -18,6 +18,7 @@ def features(df):
 
 def decide(r,h,sentiment=None,fundamental=None,kind='crypto',tick=None):
     p,a=float(r.close),float(r.atr); choices=[]
+    minimum=max(6,min(10,int(os.getenv('SIGNAL_MIN_TESTS','6'))))
     for side in ([1] if kind=='stock' else [1,-1]):
         trend=side*(r.ema20-r.ema50)>0 and side*(h.ema20-h.ema50)>0
         momentum=side*r.macd>0; improving=side*(r.macd-r.prev_macd)>0
@@ -41,11 +42,33 @@ def decide(r,h,sentiment=None,fundamental=None,kind='crypto',tick=None):
           'Structure reversal':{'Reversal confirmed':reversal,'Opposing trend not strong':side*(h.ema20-h.ema50)>=-h.atr,'Momentum recovering':improving,'Relative volume >= 1.3':r.volume_ratio>=1.3,'Directional candle':directional},
           'Momentum':{'Trend aligned':trend,'Momentum aligned':momentum and improving,'Breakout':breakout,'RSI':rsi,'Relative volume >= 1.3':r.volume_ratio>=1.3},
           'Volatility squeeze':{'Prior compression':r.prev_width<=r.bb_floor*1.5,'Breakout':breakout,'Trend aligned':trend,'Relative volume >= 1.2':r.volume_ratio>=1.2,'Momentum aligned':momentum}}
+        # Ten independent, equally weighted technical checks; not a probability model.
+        triggers={'Trend continuation':trend and directional,
+                  'Breakout retest':retest,'Trend pullback':pullback,
+                  'Structure reversal':reversal,'Momentum':momentum and improving and directional,
+                  'Volatility squeeze':r.prev_width<=r.bb_floor*1.5 and breakout}
+        local=side*(r.ema20-r.ema50)>0
+        higher=side*(h.ema20-h.ema50)>0
+        market_trend='BULLISH' if h.ema20>h.ema50 else 'BEARISH' if h.ema20<h.ema50 else 'SIDEWAYS'
+        hard={'Valid price levels':common['Valid price levels'],
+              'Finite technical inputs':all(math.isfinite(float(v)) for v in (p,a,r.ema20,r.ema50,h.ema20,h.ema50,r.macd,r.prev_macd,r.rsi,r.adx,r.volume_ratio,r.range_high,r.range_low,r.open,r.prev_close)),
+              'Volatility within broad safety range':bool(p>0 and .0003<=a/p<=.10),
+              'News not opposing':common['News not opposing'],
+              'Fundamentals not opposing':common['Fundamentals not opposing']}
         for name,g in strategies.items():
-            gates={k:bool(v) for k,v in {**common,**g}.items()};failed=[k for k,v in gates.items() if not v]
-            choices.append((len(failed),name,side,entry,stop,target,gates,failed))
-    choices.sort(key=lambda x:(x[0],x[1])); n,name,side,entry,stop,target,gates,failed=choices[0]; ok=n==0
-    return dict(direction=('LONG' if side==1 else 'SHORT') if ok else 'WAIT',strategy=name,entry=entry if ok else None,stop=stop if ok else None,target=target if ok else None,risk_reward=3 if ok else None,score=sum(gates.values()),votes=gates,failed=failed,atr=a,rsi=float(r.rsi),regime='TRENDING' if r.adx>=25 else 'MIXED',strategy_matches=[x[1] for x in choices if x[0]==0],strategy_diagnostics={f'{x[1]}:{x[2]}':x[-1] for x in choices})
+            checks={'Strategy trigger':triggers[name], 'Local trend aligned':local,
+                    'Higher timeframe aligned':higher, 'Momentum aligned or improving':momentum or improving,
+                    'RSI controlled':rsi, 'Relative volume >= 0.9':r.volume_ratio>=.9,
+                    'ADX >= 18':r.adx>=18,'Not extended':common['Not extended'],
+                    'Room to target':common['Room to target'],'Directional candle':directional}
+            checks={k:bool(v) for k,v in checks.items()}
+            hard={k:bool(v) for k,v in hard.items()}
+            n=sum(checks.values()); ok=all(hard.values()) and n>=minimum
+            choices.append(dict(name=name,side=side,entry=entry,stop=stop,target=target,checks=checks,hard=hard,n=n,ok=ok,trigger=bool(triggers[name]),market_trend=market_trend,alignment='WITH TREND' if higher else 'COUNTER TREND' if market_trend!='SIDEWAYS' else 'NEUTRAL',specific=sum(bool(v) for v in g.values())/len(g)))
+    choices.sort(key=lambda x:(x['ok'],x['n'],x['trigger'],x['specific']),reverse=True)
+    x=choices[0]; ok=x['ok']; side=x['side']; n=x['n']; gates={**x['checks'],**x['hard']}
+    failed=[k for k,v in gates.items() if not v]
+    return dict(direction=('LONG' if side==1 else 'SHORT') if ok else 'WAIT',strategy=x['name'] if x['trigger'] else 'General technical candidate',entry=x['entry'] if ok else None,stop=x['stop'] if ok else None,target=x['target'] if ok else None,risk_reward=3 if ok else None,score=n,technical_score=n,technical_total=10,technical_score_pct=n*10,technical_checks=x['checks'],hard_checks=x['hard'],minimum_tests=minimum,market_trend=x['market_trend'],trend_alignment=x['alignment'],votes=gates,failed=failed,atr=a,rsi=float(r.rsi),regime='TRENDING' if r.adx>=25 else 'MIXED',strategy_matches=[v['name'] for v in choices if v['ok'] and v['trigger']],strategy_diagnostics={f"{v['name']}:{v['side']}":[k for k,b in v['checks'].items() if not b] for v in choices})
 
 def simulate(d, higher, seconds, hi_seconds, cost_bps=20,kind="crypto"):
     """Technical-only, chronological next-open simulation; no historical spread/news/funding."""
