@@ -170,7 +170,13 @@ def positions_review(_=Depends(auth)):
                     d,_=market_bars(k,s,e,i); h,_=market_bars(k,s,e,{'5min':'15min','15min':'1h','1h':'1day','1day':'1day'}[i]); now=pd.Timestamp.now(tz='UTC'); hi={'5min':'15min','15min':'1h','1h':'1day','1day':'1day'}[i]
                     if i=='1day' or not SECONDS[i]<=(now-d.datetime.iloc[-1]).total_seconds()<=2.2*SECONDS[i] or not SECONDS[hi]<=(now-h.datetime.iloc[-1]).total_seconds()<=2.2*SECONDS[hi]:raise ValueError('Stale or non-independent trend data')
                     _,sent,_,_,_=context(s[:-3]+'/USD' if k=='crypto' and s.endswith('USD') else s,k,e)
-                    v=review(r,price,strict_indicators(d),strict_indicators(h),sent)
+                    # Discretionary reviews need a full new candle opened after actual entry.
+                    # Hard stop/target checks above remain immediate.
+                    entered=pd.Timestamp(r['actual']['confirmed_at'],unit='s',tz='UTC')
+                    if d.datetime.iloc[-1] < entered:
+                        v.update(action='WAIT',reasons=['Waiting for first full post-entry completed candle; original stop and target remain active'])
+                    else:
+                        v=review(r,price,strict_indicators(d),strict_indicators(h),sent)
                 except Exception:pass # preserve explicit UNAVAILABLE result
             v['quote_age_seconds']=round(age,1)
         except Exception:
