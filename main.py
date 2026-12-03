@@ -103,15 +103,16 @@ def evaluate(symbol,exchange,kind,interval,record=True,include_context=True):
     if kind in ('crypto','stock'):
         try:
             snapshot=quote(kind,symbol,exchange); bid=snapshot['bid']; ask=snapshot['ask']; mid=(bid+ask)/2
-            qok=bool(0<bid<=ask and 0<=time.time()-snapshot['timestamp']<=90 and (ask-bid)/mid<=.0015 and abs(mid-float(d.close.iloc[-1]))<=.5*s['atr'])
+            qok=bool(0<bid<=ask and 0<=time.time()-snapshot['timestamp']<=90 and (ask-bid)/mid<=.0015 and abs(mid-float(d.close.iloc[-1]))<=.75*s['atr'])
         except (HTTPException,KeyError,ValueError,TypeError,IndexError,ZeroDivisionError):qok=False
         s['votes']['Fresh narrow-spread quote near entry']=qok
         if not qok:
             s['failed'].append('Fresh narrow-spread quote near entry'); s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None); warnings.append('Quote missing, stale, wide spread or price moved too far')
-        s['score']=sum(s['votes'].values())
+        s['score']=s.get('technical_score',sum(s['votes'].values()))
     if s['direction']!='WAIT' and snapshot:
         from scanner import extra_gates
         extra_gates(s,snapshot,kind)
+    s.setdefault('hard_checks',{}).update({k:v for k,v in s['votes'].items() if k not in s.get('technical_checks',{})})
     trade_id=None
     if record:
         journal.advance(kind,symbol,exchange,interval,d,seconds)
