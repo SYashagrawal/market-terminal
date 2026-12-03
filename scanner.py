@@ -19,7 +19,7 @@ def extra_gates(s,q,kind):
     # Conservative configurable cost assumptions, not exchange fee quotations.
     cost_bps=num(os.getenv('SCAN_ROUND_TRIP_BPS','20'))
     cost=entry*max(0,cost_bps)/10000+(ask-bid)
-    gates={'Trading friction within risk limit':0<=cost<=.30*risk,
+    gates={'Trading friction within risk limit':0<=cost<= (.60 if s.get('scalp_plan') else .30)*risk,
            'Executable entry within 0.5R':abs((ask if side==1 else bid)-entry)<=.5*risk}
     if kind=='crypto':
         raw=q.get('funding_rate')
@@ -30,6 +30,7 @@ def extra_gates(s,q,kind):
     s['votes'].update(gates);s['failed']=[k for k,v in s['votes'].items() if not v];s['score']=s.get('technical_score',sum(s['votes'].values()));s.setdefault('hard_checks',{}).update(gates)
     s['estimated_round_trip_cost_R']=cost/risk
     s['net_reward_risk']=(3-cost/risk)/(1+cost/risk)
+    if s.get('scalp_plan'):s['scale_net_reward_risk']=(2-cost/risk)/(1+cost/risk)
     if not all(gates.values()):s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None)
 
 def prefilter(kind):
