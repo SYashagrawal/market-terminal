@@ -1,6 +1,7 @@
 import os,time,io,threading
 from functools import lru_cache
 import requests,pandas as pd
+import upstox_data as up
 from fastapi import HTTPException
 DELTA='https://api.india.delta.exchange/v2'; KITE='https://api.kite.trade'; TD='https://api.twelvedata.com'
 SECONDS={'5min':300,'15min':900,'1h':3600,'1day':86400}
@@ -23,6 +24,11 @@ def kite_headers():
     key=os.getenv('KITE_API_KEY'); token=os.getenv('KITE_ACCESS_TOKEN')
     if not key or not token:raise HTTPException(503,'Set KITE_API_KEY and KITE_ACCESS_TOKEN')
     return {'X-Kite-Version':'3','Authorization':f'token {key}:{token}'}
+CRYPTO_BASES=set('BTC ETH SOL XRP BNB ADA DOGE AVAX LTC BCH DOT LINK UNI NEAR INJ SUI TIA ARB OP AAVE TRX XMR ZEC ETC FIL ATOM HBAR XLM ALGO ICP TON HYPE TAO PEPE 1000PEPE 1000SHIB 1000BONK 1000FLOKI WIF FARTCOIN PENGU ENA JUP DYDX RUNE GALA SAND MANA APT POL SEI WLD ONDO CRV COMP MKR LDO IMX STX QNT KSM FET AR GRT SNX SUSHI ZK STRK PYTH ORDI BERA PUMP BONK SHIB FLOKI DASH EOS ZRO PENDLE RAY JTO'.split())
+def crypto_underlying(p):
+    allowed=CRYPTO_BASES|set(os.getenv('CRYPTO_EXTRA_BASES','').upper().replace(',',' ').split())
+    sym=p.get('symbol','');base=sym[:-3] if sym.endswith('USD') else ''
+    return base in allowed
 @lru_cache(maxsize=16)
 def catalog(kind,bucket):
     out=[]
@@ -31,12 +37,13 @@ def catalog(kind,bucket):
         while True:
             raw=get(DELTA+'/products',{'page_size':100,'contract_types':'perpetual_futures',**({'after':after} if after else {})})
             for p in raw['result']:
-                if p.get('state')=='live' and p.get('contract_type')=='perpetual_futures':out.append(dict(symbol=p['symbol'],name=p.get('description',p['symbol']),exchange='DELTA',type=p.get('contract_type',''),tick=p.get('tick_size'),contract=p.get('contract_value')))
+                if p.get('state')=='live' and p.get('contract_type')=='perpetual_futures' and crypto_underlying(p):out.append(dict(symbol=p['symbol'],name=p.get('description',p['symbol']),exchange='DELTA',type=p.get('contract_type',''),tick=p.get('tick_size'),contract=p.get('contract_value')))
             after=(raw.get('meta') or {}).get('after')
             if not after:break
             if after in seen:raise HTTPException(502,'Repeated catalog cursor')
             seen.add(after)
     elif kind=='stock':
+        if up.enabled():return sorted(up.catalog(bucket),key=lambda x:(x['symbol'],x['exchange']))
         d=pd.read_csv(io.StringIO(get(KITE+'/instruments',headers=kite_headers(),csv=True))).fillna('')
         for p in d.to_dict('records'):
             if p['exchange'] in ('NSE','BSE') and p['instrument_type']=='EQ':out.append(dict(symbol=p['tradingsymbol'],name=p['name'],exchange=p['exchange'],type=p['instrument_type'],token=int(p['instrument_token']),tick=p['tick_size'],lot=p['lot_size']))
@@ -58,6 +65,8 @@ def native_bars(kind,symbol,exchange,interval,bucket):
         if p['type']!='perpetual_futures':raise HTTPException(422,'Analysis supports linear perpetual futures only; other products listed for discovery')
         raw=get(DELTA+'/history/candles',{'symbol':symbol,'resolution':{'5min':'5m','15min':'15m','1h':'1h','1day':'1d'}[interval],'start':now-sec*450,'end':now})
         d=pd.DataFrame(raw['result']); d['datetime']=pd.to_datetime(d.time,unit='s',utc=True)
+    elif up.enabled():
+        d=up.candles(p,interval)
     else:
         end=pd.Timestamp.now(tz='Asia/Kolkata'); start=end-pd.Timedelta(days={'5min':30,'15min':60,'1h':90,'1day':700}[interval]); iv={'5min':'5minute','15min':'15minute','1h':'60minute','1day':'day'}[interval]
         if p['type']!='EQ':raise HTTPException(422,'Indian analysis supports cash equities only; derivatives listed for discovery')
@@ -74,6 +83,8 @@ def quote(kind,symbol,exchange):
         r=get(DELTA+'/tickers/'+symbol)['result']; q=r['quotes']; stamp=float(r['timestamp']); stamp=stamp/1e6 if stamp>1e14 else stamp/1000 if stamp>1e11 else stamp
         return {'bid':float(q['best_bid']),'ask':float(q['best_ask']),'timestamp':stamp,'open_interest':r.get('oi'),'mark_price':r.get('mark_price'),'funding_rate':r.get('funding_rate')}
     if kind=='stock':
+        if up.enabled():
+            p=instrument(kind,symbol,exchange);return up.normalize(up.quotes([p])[p['token']])
         key=exchange+':'+symbol; r=get(KITE+'/quote',{'i':key},kite_headers())['data'][key]; t=pd.Timestamp(r['timestamp']); t=t.tz_localize('Asia/Kolkata') if t.tzinfo is None else t
         return {'bid':float(r['depth']['buy'][0]['price']),'ask':float(r['depth']['sell'][0]['price']),'timestamp':t.timestamp()}
     return None
