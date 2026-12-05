@@ -7,12 +7,18 @@ from fastapi.responses import FileResponse
 from engine import indicators,strict_indicators,strict_signal,backtest
 from providers import catalog,instrument,native_bars,SECONDS,quote
 import journal
+import intelligence
 from strategy import features,decide,simulate
 from pydantic import BaseModel,Field
 app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None); security=HTTPBasic()
 def auth(c:HTTPBasicCredentials=Depends(security)):
     expected=os.getenv('APP_PASSWORD','')
     if not expected or not secrets.compare_digest(c.password.encode(),expected.encode()): raise HTTPException(401,'Authentication required',headers={'WWW-Authenticate':'Basic'})
+@app.middleware('http')
+async def no_cache(request,call_next):
+    response=await call_next(request)
+    if request.url.path.startswith('/api/'):response.headers['Cache-Control']='no-store'
+    return response
 @app.get('/health')
 def health(): return {'ok':True}
 @app.get('/')
@@ -91,6 +97,7 @@ def evaluate(symbol,exchange,kind,interval,record=True,include_context=True,entr
     hi_seconds=SECONDS[{'5min':'15min','15min':'1h','1h':'1day','1day':'1day'}[interval]]; hi_age=(pd.Timestamp.now(tz='UTC')-hi.datetime.iloc[-1]).total_seconds()
     if age>seconds*2.2 or age<seconds or not hi_seconds<=hi_age<=2.2*hi_seconds or interval=='1day':
         s['votes']['Fresh completed candles']=False; s['failed'].append('Fresh completed candles'); warnings.append('Signal suppressed: stale/incomplete data or daily higher timeframe unavailable' ); s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None)
+    setup=None
     if entry_interval and s['direction']!='WAIT':
         # The faster entry uses the original one-hour context and requires a fresh
         # completed 15-minute candle with directional EMA alignment. No change to
@@ -129,6 +136,34 @@ def evaluate(symbol,exchange,kind,interval,record=True,include_context=True,entr
         extra_gates(s,snapshot,kind)
         if s.get('cost_warning'):warnings.append(s['cost_warning'])
     s.setdefault('hard_checks',{}).update({k:v for k,v in s['votes'].items() if k not in s.get('technical_checks',{})})
+    if kind=='crypto' and s['direction']!='WAIT':
+        def optional(iv,sym=symbol):
+            try:
+                frame,_=market_bars(kind,sym,exchange,iv)
+                if not SECONDS[iv]<=(pd.Timestamp.now(tz='UTC')-frame.datetime.iloc[-1]).total_seconds()<=2.2*SECONDS[iv]:return None
+                return frame
+            except Exception:return None
+        # Additional data only for otherwise eligible candidates, not every token.
+        d5=d if analysis_interval=='5min' else optional('5min')
+        d15=d if analysis_interval=='15min' else setup if setup is not None else optional('15min')
+        s['research']=intelligence.assess(s,d5,d15,d15 if symbol=='BTCUSD' else optional('15min','BTCUSD'))
+        if s.get('entry') and s.get('stop'):
+            radius=.5*abs(s['entry']-s['stop']);s['research'].update(entry_zone_low=s['entry']-radius,entry_zone_high=s['entry']+radius,valid_until=time.time()+300)
+        warnings.extend(s['research']['warnings'])
+        intelligence.gate(s)
+        if s['direction']!='WAIT' and snapshot and time.time()-snapshot['timestamp']>15:
+            try:
+                snapshot=quote(kind,symbol,exchange)
+                bid,ask,stamp=map(float,(snapshot['bid'],snapshot['ask'],snapshot['timestamp']))
+                if not 0<bid<=ask or not 0<=time.time()-stamp<=15 or (ask-bid)/((ask+bid)/2)>.0015:raise ValueError('Invalid quote')
+                from scanner import extra_gates
+                extra_gates(s,snapshot,kind)
+            except Exception:
+                s['failed'].append('Fresh quote unavailable after entry checks');s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None)
+        if s['direction']!='WAIT':
+            rows=journal.list_rows();warnings.extend(intelligence.capital_context(rows)['warnings'])
+        if s['direction']!='WAIT' and intelligence.cooldown(rows,symbol,kind,exchange):
+            s['failed'].append('60-minute cooldown after recorded loss');s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None)
     trade_id=None
     if record:
         journal.advance(kind,symbol,exchange,interval,d,seconds)
@@ -137,7 +172,7 @@ def evaluate(symbol,exchange,kind,interval,record=True,include_context=True,entr
 
 @app.get('/api/journal')
 def history(_=Depends(auth)):
-    rows=journal.list_rows(); resolved=[r for r in rows if r['status'] in ('TARGET','STOP')]; return {'trades':rows,'summary':{'signals':len(rows),'targets':sum(r['status']=='TARGET' for r in rows),'stops':sum(r['status']=='STOP' for r in rows),'resolved_win_rate_pct':round(100*sum(r['status']=='TARGET' for r in resolved)/len(resolved),2) if resolved else None,'gross_R':round(sum(r['result_R'] for r in resolved),3),'manual_execution_records':sum(r['actual'] is not None for r in rows)}}
+    rows=journal.list_rows(); resolved=[r for r in rows if r['status'] in ('TARGET','STOP')]; return {'trades':rows,'capital':intelligence.capital_context(rows),'summary':{'signals':len(rows),'targets':sum(r['status']=='TARGET' for r in rows),'stops':sum(r['status']=='STOP' for r in rows),'resolved_win_rate_pct':round(100*sum(r['status']=='TARGET' for r in resolved)/len(resolved),2) if resolved else None,'gross_R':round(sum(r['result_R'] for r in resolved),3),'manual_execution_records':sum(r['actual'] is not None for r in rows)}}
 @app.post('/api/journal/refresh')
 def refresh(_=Depends(auth)):
     errors=[]; keys={(r['kind'],r['symbol'],r['exchange'],r['interval']) for r in journal.list_rows() if r['status'] in ('PENDING','OPEN')}
@@ -167,8 +202,15 @@ def partial_fill(id:str,body:PartialFill,_=Depends(auth)):
     if not r:raise HTTPException(404,'Signal not found')
     return r
 
+_review_lock=__import__('threading').Lock()
 @app.post('/api/positions/review')
 def positions_review(_=Depends(auth)):
+    if not _review_lock.acquire(blocking=False):
+        rows=[r for r in journal.list_rows() if r.get('actual') and r['actual'].get('exit') is None];return {'positions':[dict(r.get('latest_review') or {'id':r['id'],'symbol':r['symbol'],'action':'UNAVAILABLE','reasons':['Technical review in progress'], 'stop':r['stop'],'target':r['target'],'checked_at':None}) for r in rows[:10]],'remaining':max(0,len(rows)-10),'cached':True}
+    try:return _positions_review()
+    finally:_review_lock.release()
+
+def _positions_review():
     from monitor import review
     rows=[r for r in journal.list_rows() if r.get('actual') and r['actual'].get('exit') is None]
     results=[]
@@ -193,7 +235,8 @@ def positions_review(_=Depends(auth)):
                     else:
                         v=review(r,price,strict_indicators(d),strict_indicators(h),sent)
                 except Exception:pass # preserve explicit UNAVAILABLE result
-            v['quote_age_seconds']=round(age,1)
+            v['quote_age_seconds']=round(time.time()-q['timestamp'],1);v['quote_at']=q['timestamp']
+            if v['quote_age_seconds']>90:v.update(action='UNAVAILABLE',reasons=['Quote expired during review; check exchange'],price=None,unrealized_R=None)
         except Exception:
             v={'action':'UNAVAILABLE','reasons':['Fresh executable-side quote unavailable; check broker directly'],'price':None,'unrealized_R':None,'stop':r['stop'],'target':r['target']}
         v['checked_at']=time.time();v['id']=r['id'];v['symbol']=s
@@ -227,12 +270,10 @@ def scheduler_loop():
         try:
             if now>=next_review:
                 next_review=now+60
-                try: positions_review()
-                except Exception as e: _scheduler_state['review_error']=type(e).__name__
+                pass # separate review worker
             if now>=next_refresh:
                 next_refresh=now+300
-                try: refresh()
-                except Exception as e: _scheduler_state['refresh_error']=type(e).__name__
+                pass # separate journal worker
             if now>=next_scan and not scanner.busy():
                 next_scan=now+300
                 kind=os.getenv('AUTO_SCAN_MARKET','crypto'); interval=os.getenv('AUTO_SCAN_INTERVAL','15min')
@@ -246,6 +287,10 @@ def scheduler_loop():
 def launch_scheduler():
     if os.getenv('AUTO_SCAN_ENABLED','false').lower()=='true':
         _scheduler_stop.clear();threading.Thread(target=scheduler_loop,daemon=True).start()
+    _scheduler_stop.clear()
+    threading.Thread(target=periodic,args=(positions_review,60,'review_error'),daemon=True).start()
+    threading.Thread(target=periodic,args=(refresh,300,'refresh_error'),daemon=True).start()
+    threading.Thread(target=periodic,args=(barrier_review,5,'quote_error'),daemon=True).start()
 @app.on_event('shutdown')
 def stop_scheduler():_scheduler_stop.set()
 @app.get('/api/automation')
@@ -277,3 +322,54 @@ def position_chart(trade_id:str,interval:str=Query('5min',pattern='^(5min|15min|
     except Exception:pass
     entry=float(r['actual']['entry']);side=1 if r['direction']=='LONG' else -1
     return dict(id=r['id'],symbol=s,exchange=e,direction=r['direction'],currency=meta.get('currency'),interval=interval,candles=candles,entry=entry,stop=r['stop'],target=r['target'],confirmed_at=r['actual'].get('confirmed_at'),price=price,quote_at=quote_at,price_return_pct=100*side*(price-entry)/entry if price is not None else None,remaining_fraction=max(0,1-sum(f['fraction'] for f in r['actual'].get('partials',[]))),candle_end=candles[-1]['time']+SECONDS[interval],server_time=time.time())
+
+
+def periodic(fn,interval,key):
+    while not _scheduler_stop.is_set():
+        try:fn();_scheduler_state[key]=None
+        except Exception as e:_scheduler_state[key]=type(e).__name__
+        if _scheduler_stop.wait(interval):break
+
+def open_row(id):
+    r=next((r for r in journal.list_rows() if r['id']==id),None)
+    if not r or not r.get('actual') or r['actual'].get('exit') is not None:raise HTTPException(404,'Open journal position not found')
+    return r
+
+def fresh_exit(r):
+    try:
+        q=quote(r['kind'],r['symbol'],r['exchange']);bid,ask,stamp=map(float,(q['bid'],q['ask'],q['timestamp']))
+        if not all(map(math.isfinite,(bid,ask,stamp))) or not 0<bid<=ask or not 0<=time.time()-stamp<=15:raise ValueError()
+        price=bid if r['direction']=='LONG' else ask
+        return price,stamp
+    except Exception:raise HTTPException(503,'Fresh exit-side quote unavailable; check exchange')
+
+@app.get('/api/positions/{id}/quote')
+def position_quote(id:str,_=Depends(auth)):
+    r=open_row(id);price,stamp=fresh_exit(r);side=1 if r['direction']=='LONG' else -1
+    return {'id':id,'price':price,'quote_at':stamp,'return_pct':100*side*(price-r['actual']['entry'])/r['actual']['entry'],'stop_breached':side*(price-r['stop'])<=0,'target_reached':side*(price-r['target'])>=0}
+
+@app.post('/api/positions/{id}/close')
+def position_close(id:str,_=Depends(auth)):
+    r=open_row(id);price,stamp=fresh_exit(r)
+    try:return journal.close_at_quote(id,r['actual'],price,stamp)
+    except ValueError as e:raise HTTPException(409,str(e))
+
+
+def barrier_review():
+    for r in journal.list_rows():
+        a=r.get('actual')
+        if not a or a.get('exit') is not None:continue
+        try:price,stamp=fresh_exit(r)
+        except HTTPException:continue
+        side=1 if r['direction']=='LONG' else -1
+        if side*(price-r['stop'])<=0 or side*(price-r['target'])>=0:
+            reason='Stop breached' if side*(price-r['stop'])<=0 else 'Target reached'
+            alerts.notify('barrier:'+reason+':'+r['id']+':'+str(a['confirmed_at']),f"Market Terminal | {reason}: {r['symbol']}\nFresh exit-side quote: {price:.10g}\nCheck actual exchange order immediately. No order placed.")
+
+
+class ExitCorrection(BaseModel):
+    price:float=Field(gt=0,allow_inf_nan=False)
+@app.post('/api/journal/{id}/reconcile-exit')
+def reconcile_exit(id:str,body:ExitCorrection,_=Depends(auth)):
+    try:return journal.reconcile_exit(id,body.price)
+    except ValueError as e:raise HTTPException(409,str(e))
