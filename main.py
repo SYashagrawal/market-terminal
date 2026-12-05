@@ -211,7 +211,7 @@ _review_lock=__import__('threading').Lock()
 @app.post('/api/positions/review')
 def positions_review(_=Depends(auth)):
     if not _review_lock.acquire(blocking=False):
-        rows=[r for r in journal.list_rows() if r.get('actual') and r['actual'].get('exit') is None];return {'positions':[dict(r.get('latest_review') or {'id':r['id'],'symbol':r['symbol'],'action':'UNAVAILABLE','reasons':['Technical review in progress'], 'stop':r['stop'],'target':r['target'],'checked_at':None}) for r in rows[:10]],'remaining':max(0,len(rows)-10),'cached':True}
+        rows=[r for r in journal.list_rows() if r.get('actual') and r['actual'].get('exit') is None];return {'positions':[dict(r.get('latest_review') or {'id':r['id'],'symbol':r['symbol'],'action':'UNAVAILABLE','reasons':['Technical review in progress'], 'stop':r['stop'],'target':r['target'],'checked_at':None}) for r in rows[:10]],'remaining':max(0,len(rows)-10),'cached':True,'server_time':time.time()}
     try:return _positions_review()
     finally:_review_lock.release()
 
@@ -231,13 +231,14 @@ def _positions_review():
                 try:
                     d,_=market_bars(k,s,e,i); h,_=market_bars(k,s,e,{'5min':'15min','15min':'1h','1h':'1day','1day':'1day'}[i]); now=pd.Timestamp.now(tz='UTC'); hi={'5min':'15min','15min':'1h','1h':'1day','1day':'1day'}[i]
                     if i=='1day' or not SECONDS[i]<=(now-d.datetime.iloc[-1]).total_seconds()<=2.2*SECONDS[i] or not SECONDS[hi]<=(now-h.datetime.iloc[-1]).total_seconds()<=2.2*SECONDS[hi]:raise ValueError('Stale or non-independent trend data')
-                    _,sent,_,_,_=context(s[:-3]+'/USD' if k=='crypto' and s.endswith('USD') else s,k,e)
                     # Discretionary reviews need a full new candle opened after actual entry.
                     # Hard stop/target checks above remain immediate.
                     entered=pd.Timestamp(r['actual']['confirmed_at'],unit='s',tz='UTC')
                     if d.datetime.iloc[-1] < entered:
                         v.update(action='WAIT',reasons=['Waiting for first full post-entry completed candle; original stop and target remain active'])
                     else:
+                        _,sent,_,_,_=context(s[:-3]+'/USD' if k=='crypto' and s.endswith('USD') else s,k,e)
+                        price,stamp=fresh_exit(r);q={'timestamp':stamp}
                         v=review(r,price,strict_indicators(d),strict_indicators(h),sent)
                 except Exception:pass # preserve explicit UNAVAILABLE result
             v['quote_age_seconds']=round(time.time()-q['timestamp'],1);v['quote_at']=q['timestamp']
@@ -253,7 +254,7 @@ def _positions_review():
             if v['action']=='EXIT':
                 import alerts
                 alerts.notify('exit:'+r['id']+':'+str(r['actual']['confirmed_at']),f"Market Terminal | EXIT review: {s}\n"+'; '.join(v['reasons'])+'\nCheck broker immediately; no order placed.')
-    return {'positions':results,'remaining':max(0,len(rows)-10)}
+    return {'positions':results,'remaining':max(0,len(rows)-10),'server_time':time.time()}
 
 @app.post('/api/scan')
 def start_scan(kind:str=Query('crypto',pattern='^(crypto|stock|both)$'),interval:str=Query('15min',pattern='^(5min|15min|1h)$'),_=Depends(auth)):
@@ -321,9 +322,7 @@ def position_chart(trade_id:str,interval:str=Query('5min',pattern='^(5min|15min|
     if not candles:raise HTTPException(502,'No valid chart candles')
     price=None; quote_at=None
     try:
-        q=quote(k,s,e); bid,ask,stamp=map(float,(q['bid'],q['ask'],q['timestamp']))
-        if all(map(math.isfinite,(bid,ask,stamp))) and 0<bid<=ask and 0<=time.time()-stamp<=90:
-            price=bid if r['direction']=='LONG' else ask;quote_at=stamp
+        price,quote_at=fresh_exit(r)
     except Exception:pass
     entry=float(r['actual']['entry']);side=1 if r['direction']=='LONG' else -1
     return dict(id=r['id'],symbol=s,exchange=e,direction=r['direction'],currency=meta.get('currency'),interval=interval,candles=candles,entry=entry,stop=r['stop'],target=r['target'],confirmed_at=r['actual'].get('confirmed_at'),price=price,quote_at=quote_at,price_return_pct=100*side*(price-entry)/entry if price is not None else None,remaining_fraction=max(0,1-sum(f['fraction'] for f in r['actual'].get('partials',[]))),candle_end=candles[-1]['time']+SECONDS[interval],server_time=time.time())
@@ -348,10 +347,36 @@ def fresh_exit(r):
         return price,stamp
     except Exception:raise HTTPException(503,'Fresh exit-side quote unavailable; check exchange')
 
+# Advisory only: track observed favourable movement using fresh executable-side quotes.
+# In-memory peaks reset on process restart; no changes to the strategy or protective levels.
+_peak_lock=threading.Lock()
+_peaks={}
+def position_advice(r,price,stamp):
+    a=r['actual']; side=1 if r['direction']=='LONG' else -1
+    entry=float(a['entry']); risk=side*(entry-r['stop']); reward=side*(r['target']-entry)
+    if risk<=0 or reward<=0:return {'warning':None}
+    move=side*(price-entry); key=(r['id'],a['confirmed_at'])
+    with _peak_lock:
+        old=_peaks.get(key,(0.0,0.0))
+        peak=max(old[0],move);_peaks[key]=(peak,max(old[1],stamp))
+    progress=move/reward; peak_progress=peak/reward
+    retrace=(peak-move)/peak if peak>0 else 0
+    booked=sum(f['fraction'] for f in a.get('partials',[]))
+    fraction=max(0,min(.5-booked,1-booked))
+    warning=None;reason=None
+    if side*(price-r['stop'])<=0 or side*(price-r['target'])>=0:pass
+    elif fraction>0 and move>0 and progress>=.8:
+        warning='NEAR TARGET';reason='At least 80% of target movement achieved; review partial profit booking.'
+    elif fraction>0 and peak_progress>=.35 and retrace>=.30:
+        warning='PROFIT REVERSAL WARNING';reason='At least 30% of observed favourable movement has been given back; review reducing exposure.'
+    elif fraction>0 and move/risk<=-.7:
+        warning='LOSS REDUCTION WARNING';reason='At least 70% of planned stop distance consumed; review reducing exposure. Stop hit is not certain.'
+    return {'warning':warning,'reason':reason,'suggested_exit_fraction':fraction if warning else None,'target_progress':progress,'peak_target_progress':peak_progress,'profit_retracement':retrace,'remaining_fraction':max(0,1-booked)}
+
 @app.get('/api/positions/{id}/quote')
 def position_quote(id:str,_=Depends(auth)):
     r=open_row(id);price,stamp=fresh_exit(r);side=1 if r['direction']=='LONG' else -1
-    return {'id':id,'price':price,'quote_at':stamp,'return_pct':100*side*(price-r['actual']['entry'])/r['actual']['entry'],'stop_breached':side*(price-r['stop'])<=0,'target_reached':side*(price-r['target'])>=0}
+    return {'id':id,'price':price,'quote_at':stamp,'return_pct':100*side*(price-r['actual']['entry'])/r['actual']['entry'],'stop_breached':side*(price-r['stop'])<=0,'target_reached':side*(price-r['target'])>=0,'server_time':time.time(),'advice':position_advice(r,price,stamp)}
 
 @app.post('/api/positions/{id}/close')
 def position_close(id:str,_=Depends(auth)):
@@ -361,7 +386,12 @@ def position_close(id:str,_=Depends(auth)):
 
 
 def barrier_review():
-    for r in journal.list_rows():
+    rows=journal.list_rows()
+    keys={(r['id'],r['actual']['confirmed_at']) for r in rows if r.get('actual') and r['actual'].get('exit') is None}
+    with _peak_lock:
+        for key in list(_peaks):
+            if key not in keys:_peaks.pop(key,None)
+    for r in rows:
         a=r.get('actual')
         if not a or a.get('exit') is not None:continue
         try:price,stamp=fresh_exit(r)
@@ -370,6 +400,10 @@ def barrier_review():
         if side*(price-r['stop'])<=0 or side*(price-r['target'])>=0:
             reason='Stop breached' if side*(price-r['stop'])<=0 else 'Target reached'
             alerts.notify('barrier:'+reason+':'+r['id']+':'+str(a['confirmed_at']),f"Market Terminal | {reason}: {r['symbol']}\nFresh exit-side quote: {price:.10g}\nCheck actual exchange order immediately. No order placed.")
+        else:
+            advice=position_advice(r,price,stamp)
+            if advice.get('warning'):
+                alerts.notify('advice:'+advice['warning']+':'+r['id']+':'+str(a['confirmed_at']),f"Market Terminal | {advice['warning']}: {r['symbol']}\n{advice['reason']}\nReview reducing {advice['suggested_exit_fraction']*100:.0f}% of original position. No order placed.")
 
 
 class ExitCorrection(BaseModel):
