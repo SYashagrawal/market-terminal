@@ -45,11 +45,17 @@ def assess(s,d5,d15,btc=None):
     return dict(category=category,volatility=level,atr5_pct=a,atr15_pct=b,stop_pct=risk_pct,atr_stop_ratio=round(a/risk_pct,3) if a is not None and risk_pct else None,btc_trend=context,latest_candle_range_pct=round(last_range,4) if last_range is not None else None,trigger=bool(checks.get('Strategy trigger')),entry_quality=sum(bool(checks.get(k)) for k in ('Strategy trigger','Not extended','Room to target','Directional candle')),warnings=warning)
 
 def gate(s):
-    if s.get('direction')=='WAIT':return
-    info=s.get('research',{});category=info.get('category')
-    if category in ('PREPARE ENTRY','HIGH RISK WATCHLIST'):
-        s.setdefault('failed',[]).append(category+': '+('; '.join(info.get('warnings',[])) or 'Review required'))
-        s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None)
+    """Advisory only: never change a qualified direction or price levels."""
+    info=s.get('research',{})
+    category=info.get('category')
+    if s.get('direction')=='WAIT':
+        info['recommendation']='Not qualified by original strategy or execution checks'
+    elif category in ('PREPARE ENTRY','HIGH RISK WATCHLIST'):
+        info['recommendation']='Not recommended for immediate entry — qualified for review'
+    elif category=='HIGH RISK':
+        info['recommendation']='Caution — qualified, elevated volatility'
+    else:
+        info['recommendation']='Qualified for manual review'
 
 def cooldown(rows,symbol,kind,exchange,now=None):
     now=time.time() if now is None else now
