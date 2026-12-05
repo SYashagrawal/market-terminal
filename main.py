@@ -81,14 +81,29 @@ def market_bars(kind,symbol,exchange,interval):
 def analyze(symbol:str=Query('BTCUSD',pattern=r'^[A-Za-z0-9./:_&-]{1,80}$'),exchange:str=Query('',max_length=30),kind:str=Query('crypto',pattern='^(crypto|stock|gold|forex)$'),interval:str=Query('15min',pattern='^(5min|15min|1h|1day)$'),_ = Depends(auth)):
     return evaluate(symbol,exchange,kind,interval)
 
-def evaluate(symbol,exchange,kind,interval,record=True,include_context=True):
-    symbol=symbol.upper(); p=instrument(kind,symbol,exchange); d,meta=market_bars(kind,symbol,exchange,interval); hi,_=market_bars(kind,symbol,exchange,{'5min':'15min','15min':'1h','1h':'1day','1day':'1day'}[interval]); news,sent,fund,overview,warnings=context(symbol[:-3]+'/USD' if kind=='crypto' and symbol.endswith('USD') else symbol,kind,exchange) if include_context else ([],None,None,{},[])
+def evaluate(symbol,exchange,kind,interval,record=True,include_context=True,entry_interval=None):
+    if entry_interval is not None and (kind!='crypto' or interval!='15min' or entry_interval!='5min' or record):raise ValueError('Early entry is scanner-only, with 15min position management')
+    analysis_interval=entry_interval or interval
+    symbol=symbol.upper(); p=instrument(kind,symbol,exchange); d,meta=market_bars(kind,symbol,exchange,analysis_interval); hi,_=market_bars(kind,symbol,exchange,{'5min':'15min','15min':'1h','1h':'1day','1day':'1day'}[interval]); news,sent,fund,overview,warnings=context(symbol[:-3]+'/USD' if kind=='crypto' and symbol.endswith('USD') else symbol,kind,exchange) if include_context else ([],None,None,{},[])
     s=decide(features(d).iloc[-1],features(hi).iloc[-1],sent,fund,kind,p.get('tick'))
-    age=(pd.Timestamp.now(tz='UTC')-d.datetime.iloc[-1]).total_seconds(); seconds=SECONDS[interval]
+    age=(pd.Timestamp.now(tz='UTC')-d.datetime.iloc[-1]).total_seconds(); seconds=SECONDS[analysis_interval]
     # No daily signal without independent higher timeframe; no missing-context signal.
     hi_seconds=SECONDS[{'5min':'15min','15min':'1h','1h':'1day','1day':'1day'}[interval]]; hi_age=(pd.Timestamp.now(tz='UTC')-hi.datetime.iloc[-1]).total_seconds()
     if age>seconds*2.2 or age<seconds or not hi_seconds<=hi_age<=2.2*hi_seconds or interval=='1day':
         s['votes']['Fresh completed candles']=False; s['failed'].append('Fresh completed candles'); warnings.append('Signal suppressed: stale/incomplete data or daily higher timeframe unavailable' ); s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None)
+    if entry_interval and s['direction']!='WAIT':
+        # The faster entry uses the original one-hour context and requires a fresh
+        # completed 15-minute candle with directional EMA alignment. No change to
+        # the strategy's ten technical votes or the journal/management timeframe.
+        setup,_=market_bars(kind,symbol,exchange,interval)
+        sr=features(setup).iloc[-1]; side=1 if s['direction']=='LONG' else -1
+        setup_age=(pd.Timestamp.now(tz='UTC')-setup.datetime.iloc[-1]).total_seconds()
+        gates={'Early entry: fresh 15min trend aligned':bool(900<=setup_age<=1980 and side*(sr.ema20-sr.ema50)>0),
+               'Early entry: completed 5min trigger':bool(s['technical_checks'].get('Strategy trigger') and s['technical_checks'].get('Directional candle'))}
+        s['votes'].update(gates)
+        s['failed'].extend(k for k,v in gates.items() if not v)
+        if not all(gates.values()):s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None)
+        warnings.append('Early entry: completed 5min trigger, 15min trend and 1h context; position review remains 15min')
     if kind=='stock':
         from datetime import datetime,time as dt_time
         from zoneinfo import ZoneInfo
@@ -118,7 +133,7 @@ def evaluate(symbol,exchange,kind,interval,record=True,include_context=True):
     if record:
         journal.advance(kind,symbol,exchange,interval,d,seconds)
         trade_id=journal.record(kind,symbol,exchange,interval,s,str(d.datetime.iloc[-1]))
-    return {'symbol':symbol,'exchange':exchange,'currency':meta.get('currency'),'as_of':str(d.datetime.iloc[-1]),'age_seconds':int(age),'data_status':'Completed REST candles; not live executable quotes','signal':s,'news':news,'fundamentals':overview,'warnings':warnings,'backtest':simulate(d,hi,seconds,hi_seconds, float(os.getenv('SCAN_ROUND_TRIP_BPS','20')),kind=kind) if record else None,'trade_id':trade_id,'quote':snapshot,'leverage':3 if kind=='crypto' else 1,'candles':[{'time':str(r.datetime),'close':float(r.close)} for r in d.tail(100).itertuples()]}
+    return {'symbol':symbol,'exchange':exchange,'currency':meta.get('currency'),'as_of':str(d.datetime.iloc[-1]),'age_seconds':int(age),'entry_interval':analysis_interval,'management_interval':interval,'data_status':'Completed REST candles; not live executable quotes','signal':s,'news':news,'fundamentals':overview,'warnings':warnings,'backtest':simulate(d,hi,seconds,hi_seconds, float(os.getenv('SCAN_ROUND_TRIP_BPS','20')),kind=kind) if record else None,'trade_id':trade_id,'quote':snapshot,'leverage':3 if kind=='crypto' else 1,'candles':[{'time':str(r.datetime),'close':float(r.close)} for r in d.tail(100).itertuples()]}
 
 @app.get('/api/journal')
 def history(_=Depends(auth)):
@@ -206,7 +221,7 @@ import threading, scanner, alerts
 _scheduler_stop=threading.Event()
 _scheduler_state={'last_cycle':None,'last_error':None}
 def scheduler_loop():
-    next_scan=0; next_review=0; next_refresh=0
+    next_scan=0; next_review=0; next_refresh=0; next_watch=0
     while not _scheduler_stop.wait(2):
         now=time.monotonic()
         try:
@@ -218,11 +233,14 @@ def scheduler_loop():
                 next_refresh=now+300
                 try: refresh()
                 except Exception as e: _scheduler_state['refresh_error']=type(e).__name__
-            if now>=next_scan and scanner.status().get('state')!='running':
+            if now>=next_scan and not scanner.busy():
                 next_scan=now+300
                 kind=os.getenv('AUTO_SCAN_MARKET','crypto'); interval=os.getenv('AUTO_SCAN_INTERVAL','15min')
                 if kind not in ('crypto','stock','both') or interval not in ('5min','15min','1h'):raise ValueError('Invalid scheduler settings')
                 scanner.start(kind,interval,evaluate);_scheduler_state.update(last_cycle=time.time(),last_error=None)
+            elif now<next_scan and now>=next_watch and not scanner.busy():
+                next_watch=now+30
+                scanner.start_watch(os.getenv('AUTO_SCAN_MARKET','crypto'),os.getenv('AUTO_SCAN_INTERVAL','15min'),evaluate)
         except Exception as e:_scheduler_state['last_error']='Scheduler: '+type(e).__name__
 @app.on_event('startup')
 def launch_scheduler():
