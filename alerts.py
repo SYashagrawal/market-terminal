@@ -18,9 +18,18 @@ def notify(key,message):
         c.execute('CREATE TABLE IF NOT EXISTS alerts (id TEXT PRIMARY KEY, sent REAL)')
         c.execute('BEGIN IMMEDIATE')
         if c.execute('SELECT 1 FROM alerts WHERE id=?',(key,)).fetchone():return 'already sent'
-        if not send(message):return 'delivery failed'
         c.execute('INSERT INTO alerts VALUES (?,?)',(key,time.time()))
+    if not send(message):
+        with journal.db() as c:c.execute('DELETE FROM alerts WHERE id=?',(key,))
+        return 'delivery failed'
     return 'sent'
 
 def signal(t):
-    s=t['signal']; p=s.get('scalp_plan'); extra=('\nMode: '+p['mode']+'\n'+ '\n'.join(f"TP{x['stage']}: {x['price']:.10g} — book {x['fraction']*100:.0f}% of original" for x in p['targets'])+f"\nScaled gross reward/risk: 1:2; estimated net: 1:{s.get('scale_net_reward_risk',0):.2f}") if p else ''; return notify('signal:'+str(t['trade_id']),f"Market Terminal V6.2 | RESEARCH SETUP\n{t['exchange']} {t['symbol']} {s['direction']}\nStrategy: {s.get('strategy','unspecified')}\nTechnical checks: {s.get('technical_score','?')}/10 ({s.get('technical_score_pct','?')}% agreement, NOT win probability)\nHigher timeframe: {s.get('market_trend','unknown')} | {s.get('trend_alignment','unknown')}\nPassed: {', '.join(k for k,v in s.get('technical_checks',{}).items() if v)}\nFailed: {', '.join(k for k,v in s.get('technical_checks',{}).items() if not v) or 'None'}\nSignal ID: {t['trade_id']}\nEntry: {s['entry']:.10g}\nStop: {s['stop']:.10g}\nTarget: {s['target']:.10g}\nGross R:R 1:3 | Estimated net reward/risk: {s.get('net_reward_risk',0):.2f}\nLeverage cap: {3 if t['kind']=='crypto' else 1}x\nRevalidate price before entry. Not an executed order.\n"+'; '.join(t.get('warnings',[]))+extra)
+    s=t['signal']
+    if s.get('research',{}).get('category')=='HIGH RISK':return 'dashboard only — elevated volatility'
+    return notify('signal:'+str(t['trade_id']),f"Market Terminal V6 | RESEARCH SETUP\n{t['exchange']} {t['symbol']} {s['direction']}\nStrategy: {s.get('strategy','unspecified')}\nTechnical checks: {s.get('technical_score','?')}/10 ({s.get('technical_score_pct','?')}% agreement, NOT win probability)\nHigher timeframe: {s.get('market_trend','unknown')} | {s.get('trend_alignment','unknown')}\nPassed: {', '.join(k for k,v in s.get('technical_checks',{}).items() if v)}\nFailed: {', '.join(k for k,v in s.get('technical_checks',{}).items() if not v) or 'None'}\nSignal ID: {t['trade_id']}\nEntry: {s['entry']:.10g}\nStop: {s['stop']:.10g}\nTarget: {s['target']:.10g}\nGross R:R 1:3 | Estimated net reward/risk: {s.get('net_reward_risk',0):.2f}\nLeverage cap: {3 if t['kind']=='crypto' else 1}x\nRevalidate price before entry. Not an executed order.\n"+'; '.join(t.get('warnings',[]))+research_text(s))
+
+
+def research_text(s):
+    r=s.get('research',{})
+    return (f"\nVolatility: {r.get('volatility')} | 5m ATR: {r.get('atr5_pct')}% | 15m ATR: {r.get('atr15_pct')}%\nBTC: {r.get('btc_trend')} | Entry status: {r.get('category')}" if r else '')
