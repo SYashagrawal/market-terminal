@@ -31,4 +31,5 @@ def signal(t):
 
 def research_text(s):
     r=s.get('research',{})
-    return (f"\nVolatility: {r.get('volatility')} | 5m ATR: {r.get('atr5_pct')}% | 15m ATR: {r.get('atr15_pct')}%\nBTC: {r.get('btc_trend')} | Entry status: {r.get('category')}\nRecommendation: {r.get('recommendation','Review manually')}" if r else '')
+    wp=r.get('win_probability') or {}; pct=wp.get('pct'); estimate=f'{pct}% ({wp.get("sample")} comparable resolved signals; uncalibrated)' if pct is not None else f'Not enough data ({wp.get("sample",0)}/20 comparable resolved signals)'
+    return (f"\nVolatility: {r.get('volatility')} | 5m ATR: {r.get('atr5_pct')}% | 15m ATR: {r.get('atr15_pct')}%\nBTC: {r.get('btc_trend')} | Entry status: {r.get('category')}\nRecommendation: {r.get('recommendation','Review manually')}\nEstimated win probability: {estimate}" if r else '')
