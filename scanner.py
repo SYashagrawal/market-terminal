@@ -77,8 +77,35 @@ def timing_gate(s,kind):
     """Retain the original extension vote; no additional rejection."""
     return
 
+def attach_probability(s,kind,interval,entry_interval=None):
+    # Research only. Never changes direction, price levels, or qualification.
+    # Historical target/stop frequency among comparable resolved signals, not a calibrated forecast.
+    result={'pct':None,'sample':0,'method':'Historical comparable resolved signals; not calibrated'}
+    try:
+        r=s.setdefault('research',{}); r['probability_entry_interval']=entry_interval or interval
+        checks=s.get('technical_checks',{}); vol=r.get('volatility'); btc=r.get('btc_trend')
+        if vol in (None,'Unknown') or btc in (None,'Unavailable'):raise ValueError('Missing context')
+        def bucket(v):return 'low' if v in ('Very low','Low') else 'moderate' if v=='Moderate' else 'high' if v in ('High','Very high','Extreme') else None
+        matches={}
+        for h in journal.list_rows():
+            hr=h.get('research') or {}; hc=h.get('technical_checks') or {}
+            if h.get('status') not in ('TARGET','STOP') or h.get('kind')!=kind or h.get('direction')!=s.get('direction') or h.get('interval')!=interval:continue
+            if hr.get('probability_entry_interval')!=r['probability_entry_interval'] or bucket(hr.get('volatility'))!=bucket(vol) or hr.get('btc_trend')!=btc:continue
+            if h.get('technical_score') is None or abs(h['technical_score']-s['technical_score'])>1 or h.get('trend_alignment')!=s.get('trend_alignment'):continue
+            keys=('Momentum aligned or improving','Strategy trigger','Room to target')
+            if any(k not in hc or k not in checks or hc[k]!=checks[k] for k in keys):continue
+            key=(h['symbol'],h['exchange'],h['as_of'],h['direction'])
+            if key not in matches or h['created']<matches[key]['created']:matches[key]=h
+        n=len(matches); wins=sum(h['status']=='TARGET' for h in matches.values());result.update(sample=n,wins=wins)
+        if n>=20:
+            f=wins/n; z=1.96; den=1+z*z/n; center=(f+z*z/(2*n))/den; half=z*math.sqrt(f*(1-f)/n+z*z/(4*n*n))/den
+            result.update(pct=round(100*f,1),low=round(100*max(0,center-half),1),high=round(100*min(1,center+half),1))
+    except Exception:pass
+    s.setdefault('research',{})['win_probability']=result
+
+
 def occupied_keys():
-    return {(r['kind'],r['symbol'],r['exchange']) for r in journal.list_rows() if r['status'] in ('PENDING','OPEN') or (r.get('actual') and r['actual'].get('exit') is None)}
+    return {(r['kind'],r['symbol'],r['exchange']) for r in journal.list_rows() if r.get('actual') and r['actual'].get('exit') is None}
 
 def run(kind,interval,evaluate):
     update(state='running',results=[],errors=[],rejections={},watchlist=[],started=time.time(),market=kind,interval=interval,progress={})
@@ -114,8 +141,10 @@ def run(kind,interval,evaluate):
                 fresh=evaluate(d['symbol'],d['exchange'],k,interval,record=False,include_context=True);s=fresh['signal']; timing_gate(s,k)
                 if s['direction']=='WAIT' or s['direction']!=d['signal']['direction']:
                     rejects.update(s.get('failed') or ['Final direction changed or revalidation failed']);continue
-                if any(r['kind']==k and r['symbol']==d['symbol'] and r['exchange']==d['exchange'] and (r['status'] in ('PENDING','OPEN') or (r.get('actual') and r['actual'].get('exit') is None)) for r in journal.list_rows()):continue
-                tid=journal.record(k,d['symbol'],d['exchange'],interval,s,fresh['as_of']);t={'kind':k,'symbol':d['symbol'],'exchange':d['exchange'],'signal':s,'warnings':fresh['warnings'],'as_of':fresh['as_of'],'trade_id':tid,'entry_interval':interval,'management_interval':interval}; published.append(t); update(results=copy.deepcopy(published)); t['notification']=alerts.signal(t); update(results=copy.deepcopy(published),notification=t['notification']);
+                if any(r['kind']==k and r['symbol']==d['symbol'] and r['exchange']==d['exchange'] and r.get('actual') and r['actual'].get('exit') is None for r in journal.list_rows()):continue
+                attach_probability(s,k,interval);tid=journal.record(k,d['symbol'],d['exchange'],interval,s,fresh['as_of'],publication=status()['started'])
+                if not tid:continue
+                t={'kind':k,'symbol':d['symbol'],'exchange':d['exchange'],'signal':s,'warnings':fresh['warnings'],'as_of':fresh['as_of'],'trade_id':tid,'entry_interval':interval,'management_interval':interval}; published.append(t); update(results=copy.deepcopy(published)); t['notification']=alerts.signal(t); update(results=copy.deepcopy(published),notification=t['notification']);
                 if len(published)>=max(1,min(5,int(os.getenv('SCAN_MAX_SIGNALS','3')))):break
             except Exception:errors.append(d['symbol']+': final verification unavailable')
         open_keys=occupied_keys()
@@ -158,8 +187,9 @@ def run_watch(pool,evaluate,cap):
                 sig2=fresh['signal'];timing_gate(sig2,'crypto')
                 if sig2['direction']=='WAIT' or sig2['direction']!=sig['direction']:waiting+=1;continue
                 if ('crypto',sym,ex) in occupied_keys():continue
-                if any(r['kind']=='crypto' and r['symbol']==sym and r['exchange']==ex and r['interval']=='15min' and r['as_of']==fresh['as_of'] and r['direction']==sig2['direction'] for r in journal.list_rows()):continue
-                tid=journal.record('crypto',sym,ex,'15min',sig2,fresh['as_of'])
+                if any(t['symbol']==sym and t['exchange']==ex for t in status().get('results',[])):continue
+                attach_probability(sig2,'crypto','15min',entry_interval='5min')
+                tid=journal.record('crypto',sym,ex,'15min',sig2,fresh['as_of'],publication=status()['started'])
                 if not tid:continue
                 t={'kind':'crypto','symbol':sym,'exchange':ex,'signal':sig2,'warnings':fresh['warnings'],'as_of':fresh['as_of'],'trade_id':tid,'entry_interval':'5min','management_interval':'15min'}
                 # Publish immediately rather than waiting for all watchlist instruments.
