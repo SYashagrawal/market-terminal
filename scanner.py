@@ -64,16 +64,32 @@ def status():
     with _lock:return copy.deepcopy(_state)
 def update(**kwargs):
     with _lock:_state.update(kwargs)
+def busy():
+    with _lock:return _state.get('state')=='running' or bool(_state.get('fast_running'))
+
 def start(kind,interval,evaluate):
     with _lock:
-        if _state.get('state')=='running':return copy.deepcopy(_state)
+        if _state.get('state')=='running' or _state.get('fast_running'):return copy.deepcopy(_state)
         _state.clear();_state.update(state='running',market=kind,interval=interval,progress={},errors=[],results=[],rejections={},watchlist=[],started=time.time())
     threading.Thread(target=run,args=(kind,interval,evaluate),daemon=True).start();return status()
+
+def timing_gate(s,kind):
+    """Defer automatic crypto entries failing the existing extension vote."""
+    if kind!='crypto' or s['direction']=='WAIT':return
+    if s.get('technical_checks',{}).get('Not extended') is False:
+        reason='Entry deferred: price extended; wait for pullback'
+        s.setdefault('votes',{})[reason]=False
+        s.setdefault('hard_checks',{})[reason]=False
+        s.setdefault('failed',[]).append(reason)
+        s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None)
+
+def occupied_keys():
+    return {(r['kind'],r['symbol'],r['exchange']) for r in journal.list_rows() if r['status'] in ('PENDING','OPEN') or (r.get('actual') and r['actual'].get('exit') is None)}
 
 def run(kind,interval,evaluate):
     update(state='running',results=[],errors=[],rejections={},watchlist=[],started=time.time(),market=kind,interval=interval,progress={})
     try:
-        candidates=[]; published=[]; progress={};errors=[]; rejects=Counter(); near=[]; occupied={(r['kind'],r['symbol'],r['exchange']) for r in journal.list_rows() if r['status'] in ('PENDING','OPEN') or (r.get('actual') and r['actual'].get('exit') is None)}
+        candidates=[]; published=[]; progress={};errors=[]; rejects=Counter(); near=[]; early_pool=[]; occupied=occupied_keys()
         for k in (['crypto','stock'] if kind=='both' else [kind]):
             if k=='stock':
                 from datetime import datetime,time as dt_time
@@ -88,7 +104,10 @@ def run(kind,interval,evaluate):
             for p in chosen:
                 try:
                     d=evaluate(p['symbol'],p['exchange'],k,interval,record=False,include_context=False)
-                    if d['signal']['direction']!='WAIT':candidates.append((k,d))
+                    sig=d['signal']; timing_gate(sig,k)
+                    if k=='crypto' and interval=='15min' and sig.get('technical_score',0)>=5:
+                        early_pool.append({'symbol':p['symbol'],'exchange':p['exchange'],'technical_score':sig['technical_score']})
+                    if sig['direction']!='WAIT':candidates.append((k,d))
                     else:
                         reasons=d['signal'].get('failed') or ['Other qualification gate']; rejects.update(reasons); near.append({'symbol':p['symbol'],'exchange':p['exchange'],'failed':reasons,'technical_score':d['signal'].get('technical_score',0)}); near.sort(key=lambda x:(-x['technical_score'],len(x['failed']))); near=near[:10]
                 except Exception as e:progress[k]['failed']+=1; rejects['Data/analysis unavailable: '+str(getattr(e,'detail',type(e).__name__))]+=1
@@ -98,12 +117,68 @@ def run(kind,interval,evaluate):
         candidates.sort(key=lambda item:(-item[1]['signal'].get('technical_score',0),item[1]['signal'].get('estimated_round_trip_cost_R',1)))
         for k,d in candidates:
             try:
-                fresh=evaluate(d['symbol'],d['exchange'],k,interval,record=False,include_context=True);s=fresh['signal']
-                if s['direction']=='WAIT':
-                    rejects.update(s.get('failed') or ['Final revalidation failed']);continue
+                fresh=evaluate(d['symbol'],d['exchange'],k,interval,record=False,include_context=True);s=fresh['signal']; timing_gate(s,k)
+                if s['direction']=='WAIT' or s['direction']!=d['signal']['direction']:
+                    rejects.update(s.get('failed') or ['Final direction changed or revalidation failed']);continue
                 if any(r['kind']==k and r['symbol']==d['symbol'] and r['exchange']==d['exchange'] and (r['status'] in ('PENDING','OPEN') or (r.get('actual') and r['actual'].get('exit') is None)) for r in journal.list_rows()):continue
-                tid=journal.record(k,d['symbol'],d['exchange'],interval,s,fresh['as_of']);t={'kind':k,'symbol':d['symbol'],'exchange':d['exchange'],'signal':s,'warnings':fresh['warnings'],'as_of':fresh['as_of'],'trade_id':tid}; published.append(t); update(results=copy.deepcopy(published)); t['notification']=alerts.signal(t); update(results=copy.deepcopy(published),notification=t['notification']);
+                tid=journal.record(k,d['symbol'],d['exchange'],interval,s,fresh['as_of']);t={'kind':k,'symbol':d['symbol'],'exchange':d['exchange'],'signal':s,'warnings':fresh['warnings'],'as_of':fresh['as_of'],'trade_id':tid,'entry_interval':interval,'management_interval':interval}; published.append(t); update(results=copy.deepcopy(published)); t['notification']=alerts.signal(t); update(results=copy.deepcopy(published),notification=t['notification']);
                 if len(published)>=max(1,min(5,int(os.getenv('SCAN_MAX_SIGNALS','3')))):break
             except Exception:errors.append(d['symbol']+': final verification unavailable')
-        update(state='done',errors=errors,finished=time.time(),qualified_before_recheck=len(candidates),rejections=dict(rejects),watchlist=near[:])
+        open_keys=occupied_keys()
+        early_pool.sort(key=lambda r:-r['technical_score'])
+        early_pool=[r for r in early_pool if ('crypto',r['symbol'],r['exchange']) not in open_keys and not any(t['symbol']==r['symbol'] and t['exchange']==r['exchange'] for t in published)][:8]
+        update(state='done',errors=errors,finished=time.time(),qualified_before_recheck=len(candidates),rejections=dict(rejects),watchlist=near[:],entry_watch=early_pool,watch_created=time.time(),fast_running=False,fast_status='Watching' if early_pool else 'No early watchlist candidates',fast_checked=0)
     except Exception as e:update(state='error',errors=['Scan interrupted: '+type(e).__name__],finished=time.time())
+
+
+def start_watch(kind,interval,evaluate):
+    """Recheck a bounded watchlist between full scans, never concurrently."""
+    if kind not in ('crypto','both') or interval!='15min':return False
+    with _lock:
+        if (_state.get('state')!='done' or _state.get('fast_running') or
+            _state.get('market')!=kind or _state.get('interval')!=interval or
+            time.time()-_state.get('watch_created',0)>900 or not _state.get('entry_watch')):return False
+        cap=max(1,min(5,int(os.getenv('SCAN_MAX_SIGNALS','3'))))
+        if len(_state.get('results',[]))>=cap:return False
+        pool=copy.deepcopy(_state['entry_watch']); _state.update(fast_running=True,fast_status='Checking early entries',fast_checked=0)
+    try:threading.Thread(target=run_watch,args=(pool,evaluate,cap),daemon=True).start()
+    except Exception:update(fast_running=False,fast_status='Early worker could not start');return False
+    return True
+
+
+def run_watch(pool,evaluate,cap):
+    checked=0; published=0; failures=0; waiting=0
+    try:
+        _,eligible,_=prefilter('crypto')
+        liquid={(p['symbol'],p['exchange']) for _,p in eligible}
+        for p in pool:
+            if len(status().get('results',[]))>=cap:break
+            sym,ex=p['symbol'],p['exchange']
+            if (sym,ex) not in liquid or ('crypto',sym,ex) in occupied_keys():continue
+            checked+=1
+            try:
+                d=evaluate(sym,ex,'crypto','15min',record=False,include_context=False,entry_interval='5min')
+                sig=d['signal'];timing_gate(sig,'crypto')
+                if sig['direction']=='WAIT':waiting+=1;continue
+                fresh=evaluate(sym,ex,'crypto','15min',record=False,include_context=True,entry_interval='5min')
+                sig2=fresh['signal'];timing_gate(sig2,'crypto')
+                if sig2['direction']=='WAIT' or sig2['direction']!=sig['direction']:waiting+=1;continue
+                if ('crypto',sym,ex) in occupied_keys():continue
+                if any(r['kind']=='crypto' and r['symbol']==sym and r['exchange']==ex and r['interval']=='15min' and r['as_of']==fresh['as_of'] and r['direction']==sig2['direction'] for r in journal.list_rows()):continue
+                tid=journal.record('crypto',sym,ex,'15min',sig2,fresh['as_of'])
+                if not tid:continue
+                t={'kind':'crypto','symbol':sym,'exchange':ex,'signal':sig2,'warnings':fresh['warnings'],'as_of':fresh['as_of'],'trade_id':tid,'entry_interval':'5min','management_interval':'15min'}
+                # Publish immediately rather than waiting for all watchlist instruments.
+                with _lock:
+                    _state['results'].append(copy.deepcopy(t));_state['finished']=time.time()
+                published+=1
+                notification=alerts.signal(t)
+                with _lock:
+                    for item in _state['results']:
+                        if item['trade_id']==tid:item['notification']=notification
+            except Exception:failures+=1
+            finally:update(fast_checked=checked)
+            time.sleep(.12)
+        update(fast_status=f'Early watch: {checked} checked, {published} new, {waiting} waiting, {failures} unavailable',fast_last=time.time())
+    except Exception as e:update(fast_status='Early watch unavailable: '+type(e).__name__,fast_last=time.time())
+    finally:update(fast_running=False)
