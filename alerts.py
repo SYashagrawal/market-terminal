@@ -26,10 +26,9 @@ def notify(key,message):
 
 def signal(t):
     s=t['signal']
-    if s.get('research',{}).get('category')=='HIGH RISK':return 'dashboard only — elevated volatility'
     return notify('signal:'+str(t['trade_id']),f"Market Terminal V6 | RESEARCH SETUP\n{t['exchange']} {t['symbol']} {s['direction']}\nStrategy: {s.get('strategy','unspecified')}\nTechnical checks: {s.get('technical_score','?')}/10 ({s.get('technical_score_pct','?')}% agreement, NOT win probability)\nHigher timeframe: {s.get('market_trend','unknown')} | {s.get('trend_alignment','unknown')}\nPassed: {', '.join(k for k,v in s.get('technical_checks',{}).items() if v)}\nFailed: {', '.join(k for k,v in s.get('technical_checks',{}).items() if not v) or 'None'}\nSignal ID: {t['trade_id']}\nEntry: {s['entry']:.10g}\nStop: {s['stop']:.10g}\nTarget: {s['target']:.10g}\nGross R:R 1:3 | Estimated net reward/risk: {s.get('net_reward_risk',0):.2f}\nLeverage cap: {3 if t['kind']=='crypto' else 1}x\nRevalidate price before entry. Not an executed order.\n"+'; '.join(t.get('warnings',[]))+research_text(s))
 
 
 def research_text(s):
     r=s.get('research',{})
-    return (f"\nVolatility: {r.get('volatility')} | 5m ATR: {r.get('atr5_pct')}% | 15m ATR: {r.get('atr15_pct')}%\nBTC: {r.get('btc_trend')} | Entry status: {r.get('category')}" if r else '')
+    return (f"\nVolatility: {r.get('volatility')} | 5m ATR: {r.get('atr5_pct')}% | 15m ATR: {r.get('atr15_pct')}%\nBTC: {r.get('btc_trend')} | Entry status: {r.get('category')}\nRecommendation: {r.get('recommendation','Review manually')}" if r else '')
