@@ -109,12 +109,12 @@ def run(kind,interval,evaluate):
                         early_pool.append({'symbol':p['symbol'],'exchange':p['exchange'],'technical_score':sig['technical_score']})
                     if sig['direction']!='WAIT':candidates.append((k,d))
                     else:
-                        reasons=d['signal'].get('failed') or ['Other qualification gate']; rejects.update(reasons); near.append({'symbol':p['symbol'],'exchange':p['exchange'],'failed':reasons,'technical_score':d['signal'].get('technical_score',0)}); near.sort(key=lambda x:(-x['technical_score'],len(x['failed']))); near=near[:10]
+                        reasons=d['signal'].get('failed') or ['Other qualification gate']; rejects.update(reasons); near.append({'symbol':p['symbol'],'exchange':p['exchange'],'failed':reasons,'technical_score':d['signal'].get('technical_score',0),'research':sig.get('research',{})}); near.sort(key=lambda x:(-x['technical_score'],len(x['failed']))); near=near[:10]
                 except Exception as e:progress[k]['failed']+=1; rejects['Data/analysis unavailable: '+str(getattr(e,'detail',type(e).__name__))]+=1
                 progress[k]['checked']+=1;update(progress=copy.deepcopy(progress),rejections=dict(rejects),watchlist=near[:])
                 time.sleep(.12)
         # Lower estimated friction first; re-fetch quote/context before publication.
-        candidates.sort(key=lambda item:(-item[1]['signal'].get('technical_score',0),item[1]['signal'].get('estimated_round_trip_cost_R',1)))
+        candidates.sort(key=lambda item:(item[1]['signal'].get('research',{}).get('category')=='HIGH RISK',-item[1]['signal'].get('technical_score',0),item[1]['signal'].get('estimated_round_trip_cost_R',1)))
         for k,d in candidates:
             try:
                 fresh=evaluate(d['symbol'],d['exchange'],k,interval,record=False,include_context=True);s=fresh['signal']; timing_gate(s,k)
