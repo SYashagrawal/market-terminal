@@ -22,7 +22,7 @@ def record(kind,symbol,exchange,interval,s,stamp):
         for x in c.execute('SELECT payload FROM journal'):
             r=json.loads(x[0]);
             if (r['kind'],r['symbol'],r['exchange'],r['interval'])==(kind,symbol,exchange,interval) and r['status'] in ('PENDING','OPEN'):return r['id']
-        save(c,dict(id=key,kind=kind,symbol=symbol,exchange=exchange,interval=interval,created=time.time(),as_of=stamp,direction=s['direction'],entry=s['entry'],stop=s['stop'],target=s['target'],status='PENDING',result_R=None,actual=None,last_checked=None))
+        save(c,dict(id=key,kind=kind,symbol=symbol,exchange=exchange,interval=interval,created=time.time(),as_of=stamp,direction=s['direction'],entry=s['entry'],stop=s['stop'],target=s['target'],status='PENDING',result_R=None,actual=None,last_checked=None,research=s.get("research",{}),technical_score=s.get("technical_score"),strategy=s.get("strategy"),trend_alignment=s.get("trend_alignment"),estimated_round_trip_cost_R=s.get("estimated_round_trip_cost_R")))
     return key
 def advance(kind,symbol,exchange,interval,d,seconds):
     with db() as c:
@@ -55,12 +55,14 @@ def actual(id,entry,exit,notes):
         x=c.execute('SELECT payload FROM journal WHERE id=?',(id,)).fetchone()
         if not x:return None
         r=json.loads(x[0]);side=1 if r['direction']=='LONG' else -1; risk=abs(r['entry']-r['stop']); previous=r.get('actual') or {};
+        if previous.get('exit') is not None:raise ValueError('Position already closed; history is preserved')
         if previous and previous.get('entry')!=entry and previous.get('partials'):raise ValueError('Cannot edit entry after partial fills')
         if previous.get('partials') and previous.get('exit') is not None:raise ValueError('Cannot edit entry or reopen after partial fills')
         r['actual']={'confirmed_at':previous.get('confirmed_at',time.time()) if previous.get('entry')==entry and previous.get('exit') is None else time.time(),'entry':entry,'exit':exit,'notes':notes,'source':'MANUAL_UNVERIFIED','entry_deviation_R':side*(entry-r['entry'])/risk,'gross_R':side*(exit-entry)/risk if exit is not None else None,'entry_matches_plan':abs(entry-r['entry'])<=risk*.05,'exit_matches_target':abs(exit-r['target'])<=risk*.05 if exit is not None else None,'exit_matches_stop':abs(exit-r['stop'])<=risk*.05 if exit is not None else None}
         if previous.get('partials'):
             r['actual']['partials']=previous['partials']; booked=sum(f['fraction'] for f in previous['partials'])
             if exit is not None:r['actual']['gross_R']=sum(f['fraction']*side*(f['price']-entry)/risk for f in previous['partials'])+(1-booked)*side*(exit-entry)/risk
+        if exit is not None:r['actual']['closed_at']=time.time()
         save(c,r);return r
 
 def store_review(id, expected, review):
@@ -95,5 +97,36 @@ def partial(id,price,fraction,fill_id):
         fills.append(dict(id=fill_id,price=price,fraction=fraction,at=time.time()))
         if total>=1-1e-8:
             side=1 if r['direction']=='LONG' else -1; risk=abs(r['entry']-r['stop'])
-            a.update(exit=sum(f['price']*f['fraction'] for f in fills),gross_R=sum(f['fraction']*side*(f['price']-a['entry'])/risk for f in fills))
+            a.update(closed_at=time.time(),exit=sum(f['price']*f['fraction'] for f in fills),gross_R=sum(f['fraction']*side*(f['price']-a['entry'])/risk for f in fills))
+        save(c,r);return r
+
+
+def close_at_quote(id,expected,price,stamp):
+    import math
+    if not math.isfinite(price) or price<=0 or not 0<=time.time()-stamp<=15:raise ValueError('Fresh quote required')
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE'); x=c.execute('SELECT payload FROM journal WHERE id=?',(id,)).fetchone()
+        if not x:return None
+        r=json.loads(x[0]);a=r.get('actual')
+        if a and a.get('exit') is not None:return r
+        if not a or a!=expected:raise ValueError('Position changed; refresh')
+        if not 0<=time.time()-stamp<=15:raise ValueError('Quote expired while saving; retry')
+        side=1 if r['direction']=='LONG' else -1; risk=abs(float(r['entry'])-float(r['stop']));entry=float(a['entry']);fills=a.get('partials') or []
+        if not math.isfinite(risk) or risk<=0:raise ValueError('Invalid original stop distance; journal unchanged')
+        gross=sum(f['fraction']*side*(f['price']-entry)/risk for f in fills)+(1-sum(f['fraction'] for f in fills))*side*(price-entry)/risk
+        a.update(exit=price,closed_at=time.time(),exit_quote_at=stamp,exit_source='QUOTE_ESTIMATE_NOT_BROKER_FILL',gross_R=gross,exit_matches_target=abs(price-r['target'])<=risk*.05,exit_matches_stop=abs(price-r['stop'])<=risk*.05)
+        save(c,r);return r
+
+
+def reconcile_exit(id,price):
+    import math
+    if not math.isfinite(price) or price<=0:raise ValueError('Invalid execution price')
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE');x=c.execute('SELECT payload FROM journal WHERE id=?',(id,)).fetchone()
+        if not x:raise ValueError('Journal record missing')
+        r=json.loads(x[0]);a=r.get('actual') or {}
+        if a.get('exit_source')!='QUOTE_ESTIMATE_NOT_BROKER_FILL':raise ValueError('Only quote-estimated closures can be reconciled')
+        side=1 if r['direction']=='LONG' else -1;risk=abs(r['entry']-r['stop']);entry=a['entry'];fills=a.get('partials',[])
+        a['estimated_exit']=a['exit'];a['exit']=price;a['exit_source']='MANUAL_UNVERIFIED';a['reconciled_at']=time.time();a['gross_R']=sum(f['fraction']*side*(f['price']-entry)/risk for f in fills)+(1-sum(f['fraction'] for f in fills))*side*(price-entry)/risk
+        a['exit_matches_target']=abs(price-r['target'])<=risk*.05;a['exit_matches_stop']=abs(price-r['stop'])<=risk*.05
         save(c,r);return r
