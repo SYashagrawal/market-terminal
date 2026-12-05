@@ -11,9 +11,11 @@ def db():
 def list_rows():
     with db() as c:return [json.loads(r['payload']) for r in c.execute('SELECT payload FROM journal ORDER BY rowid DESC')]
 def save(c,r):c.execute('INSERT OR REPLACE INTO journal VALUES (?,?)',(r['id'],json.dumps(r,allow_nan=False)))
-def record(kind,symbol,exchange,interval,s,stamp):
+def record(kind,symbol,exchange,interval,s,stamp,publication=None):
     if s['direction']=='WAIT':return None
     key=hashlib.sha256(f'{kind}:{symbol}:{exchange}:{interval}:{stamp}:{s["direction"]}'.encode()).hexdigest()[:24]
+    if publication is not None:
+        key=hashlib.sha256(f"{key}:{publication}".encode()).hexdigest()[:24]
     with db() as c:
         c.execute('BEGIN IMMEDIATE')
         old=c.execute('SELECT payload FROM journal WHERE id=?',(key,)).fetchone()
@@ -21,8 +23,9 @@ def record(kind,symbol,exchange,interval,s,stamp):
         # One open hypothetical setup per instrument/timeframe.
         for x in c.execute('SELECT payload FROM journal'):
             r=json.loads(x[0]);
-            if (r['kind'],r['symbol'],r['exchange'],r['interval'])==(kind,symbol,exchange,interval) and r['status'] in ('PENDING','OPEN'):return r['id']
-        save(c,dict(id=key,kind=kind,symbol=symbol,exchange=exchange,interval=interval,created=time.time(),as_of=stamp,direction=s['direction'],entry=s['entry'],stop=s['stop'],target=s['target'],status='PENDING',result_R=None,actual=None,last_checked=None,research=s.get("research",{}),technical_score=s.get("technical_score"),strategy=s.get("strategy"),trend_alignment=s.get("trend_alignment"),estimated_round_trip_cost_R=s.get("estimated_round_trip_cost_R")))
+            if (r['kind'],r['symbol'],r['exchange'])==(kind,symbol,exchange) and r.get('actual') and r['actual'].get('exit') is None:return None
+            if publication is None and (r['kind'],r['symbol'],r['exchange'],r['interval'])==(kind,symbol,exchange,interval) and r['status'] in ('PENDING','OPEN') and not r.get('actual'):return r['id']
+        save(c,dict(id=key,kind=kind,symbol=symbol,exchange=exchange,interval=interval,created=time.time(),as_of=stamp,direction=s['direction'],entry=s['entry'],stop=s['stop'],target=s['target'],status='PENDING',result_R=None,actual=None,last_checked=None,research=s.get("research",{}),technical_score=s.get("technical_score"),technical_checks=s.get("technical_checks",{}),strategy=s.get("strategy"),trend_alignment=s.get("trend_alignment"),estimated_round_trip_cost_R=s.get("estimated_round_trip_cost_R")))
     return key
 def advance(kind,symbol,exchange,interval,d,seconds):
     with db() as c:
