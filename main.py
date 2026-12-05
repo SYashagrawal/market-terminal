@@ -380,9 +380,21 @@ def position_quote(id:str,_=Depends(auth)):
 
 @app.post('/api/positions/{id}/close')
 def position_close(id:str,_=Depends(auth)):
-    r=open_row(id);price,stamp=fresh_exit(r)
-    try:return journal.close_at_quote(id,r['actual'],price,stamp)
+    # Idempotent full journal closure; never sends an exchange order.
+    try:
+        r=next((row for row in journal.list_rows() if row['id']==id),None)
+        if not r or not r.get('actual'):raise HTTPException(404,'Open journal position not found')
+        if r['actual'].get('exit') is not None:return r
+        price,stamp=fresh_exit(r)
+        result=journal.close_at_quote(id,r['actual'],price,stamp)
+        if not result:raise HTTPException(404,'Journal position not found')
+        return result
+    except HTTPException:raise
     except ValueError as e:raise HTTPException(409,str(e))
+    except Exception:
+        import logging
+        logging.getLogger(__name__).exception('Journal close failed for %s',id)
+        raise HTTPException(503,'Unable to save closure. Refresh history before retrying; check Render logs if repeated.')
 
 
 def barrier_review():
