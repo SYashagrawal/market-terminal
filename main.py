@@ -136,7 +136,7 @@ def evaluate(symbol,exchange,kind,interval,record=True,include_context=True,entr
         extra_gates(s,snapshot,kind)
         if s.get('cost_warning'):warnings.append(s['cost_warning'])
     s.setdefault('hard_checks',{}).update({k:v for k,v in s['votes'].items() if k not in s.get('technical_checks',{})})
-    if kind=='crypto' and s['direction']!='WAIT':
+    if kind=='crypto' and s['direction']!='WAIT' and include_context:
         def optional(iv,sym=symbol):
             try:
                 frame,_=market_bars(kind,sym,exchange,iv)
@@ -146,7 +146,10 @@ def evaluate(symbol,exchange,kind,interval,record=True,include_context=True,entr
         # Additional data only for otherwise eligible candidates, not every token.
         d5=d if analysis_interval=='5min' else optional('5min')
         d15=d if analysis_interval=='15min' else setup if setup is not None else optional('15min')
-        s['research']=intelligence.assess(s,d5,d15,d15 if symbol=='BTCUSD' else optional('15min','BTCUSD'))
+        try:
+            s['research']=intelligence.assess(s,d5,d15,d15 if symbol=='BTCUSD' else optional('15min','BTCUSD'))
+        except Exception:
+            s['research']={'category':'HIGH RISK WATCHLIST','volatility':'Unknown','warnings':['Additional research unavailable; review manually']} 
         if s.get('entry') and s.get('stop'):
             radius=.5*abs(s['entry']-s['stop']);s['research'].update(entry_zone_low=s['entry']-radius,entry_zone_high=s['entry']+radius,valid_until=time.time()+300)
         warnings.extend(s['research']['warnings'])
@@ -163,7 +166,9 @@ def evaluate(symbol,exchange,kind,interval,record=True,include_context=True,entr
         if s['direction']!='WAIT':
             rows=journal.list_rows();warnings.extend(intelligence.capital_context(rows)['warnings'])
         if s['direction']!='WAIT' and intelligence.cooldown(rows,symbol,kind,exchange):
-            s['failed'].append('60-minute cooldown after recorded loss');s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None)
+            warning='Same-token loss in last 60 minutes — cooldown advised; review before entry'
+            warnings.append(warning);s['research']['warnings'].append(warning)
+            s['research']['recommendation']='Not recommended for immediate entry — recent loss'
     trade_id=None
     if record:
         journal.advance(kind,symbol,exchange,interval,d,seconds)
