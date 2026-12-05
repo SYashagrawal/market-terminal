@@ -74,14 +74,8 @@ def start(kind,interval,evaluate):
     threading.Thread(target=run,args=(kind,interval,evaluate),daemon=True).start();return status()
 
 def timing_gate(s,kind):
-    """Defer automatic crypto entries failing the existing extension vote."""
-    if kind!='crypto' or s['direction']=='WAIT':return
-    if s.get('technical_checks',{}).get('Not extended') is False:
-        reason='Entry deferred: price extended; wait for pullback'
-        s.setdefault('votes',{})[reason]=False
-        s.setdefault('hard_checks',{})[reason]=False
-        s.setdefault('failed',[]).append(reason)
-        s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None)
+    """Retain the original extension vote; no additional rejection."""
+    return
 
 def occupied_keys():
     return {(r['kind'],r['symbol'],r['exchange']) for r in journal.list_rows() if r['status'] in ('PENDING','OPEN') or (r.get('actual') and r['actual'].get('exit') is None)}
@@ -114,7 +108,7 @@ def run(kind,interval,evaluate):
                 progress[k]['checked']+=1;update(progress=copy.deepcopy(progress),rejections=dict(rejects),watchlist=near[:])
                 time.sleep(.12)
         # Lower estimated friction first; re-fetch quote/context before publication.
-        candidates.sort(key=lambda item:(item[1]['signal'].get('research',{}).get('category')=='HIGH RISK',-item[1]['signal'].get('technical_score',0),item[1]['signal'].get('estimated_round_trip_cost_R',1)))
+        candidates.sort(key=lambda item:(-item[1]['signal'].get('technical_score',0),item[1]['signal'].get('estimated_round_trip_cost_R',1)))
         for k,d in candidates:
             try:
                 fresh=evaluate(d['symbol'],d['exchange'],k,interval,record=False,include_context=True);s=fresh['signal']; timing_gate(s,k)
