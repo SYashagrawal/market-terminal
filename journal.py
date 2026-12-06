@@ -80,7 +80,9 @@ def actual(id,entry,exit,notes):
         c.execute('BEGIN IMMEDIATE')
         x=c.execute('SELECT payload FROM journal WHERE id=?',(id,)).fetchone()
         if not x:return None
-        r=json.loads(x[0]);side=1 if r['direction']=='LONG' else -1; risk=abs(r['entry']-r['stop']); previous=r.get('actual') or {};
+        r=json.loads(x[0]);
+        if r.get('research',{}).get('paper_only'):raise ValueError('Paper-only observation; not an entry recommendation')
+        side=1 if r['direction']=='LONG' else -1; risk=abs(r['entry']-r['stop']); previous=r.get('actual') or {};
         if previous.get('exit') is not None:raise ValueError('Position already closed; history is preserved')
         if previous and previous.get('entry')!=entry and previous.get('partials'):raise ValueError('Cannot edit entry after partial fills')
         if previous.get('partials') and previous.get('exit') is not None:raise ValueError('Cannot edit entry or reopen after partial fills')
