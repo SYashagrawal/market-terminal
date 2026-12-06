@@ -140,13 +140,13 @@ def evaluate(symbol,exchange,kind,interval,record=True,include_context=True,entr
             entry_plan(s,snapshot,p.get('tick'),float(d.close.iloc[-1]))
             if not include_context:
                 # Warm optional candles during the baseline scan; never wait on them.
-                optional_frames(symbol,exchange,market_bars,('5min',))
+                optional_frames(symbol,exchange,market_bars,('5min','1min','4h','1day','1h','15min'))
                 if symbol!='BTCUSD':optional_frames('BTCUSD',exchange,market_bars,('15min',))
         extra_gates(s,snapshot,kind)
         if s.get('cost_warning'):warnings.append(s['cost_warning'])
     s.setdefault('hard_checks',{}).update({k:v for k,v in s['votes'].items() if k not in s.get('technical_checks',{}) and k not in s.get('advisory_checks',{})})
     if kind=='crypto' and s['direction']!='WAIT' and include_context:
-        frames=optional_frames(symbol,exchange,market_bars,('5min','15min','1min','4h'))
+        frames=optional_frames(symbol,exchange,market_bars,('5min','15min','1min','4h','1day','1h'))
         btc_frames=optional_frames('BTCUSD',exchange,market_bars,('15min',)) if symbol!='BTCUSD' else frames
         d5=d if analysis_interval=='5min' else frames.get('5min')
         d15=d if analysis_interval=='15min' else setup if setup is not None else frames.get('15min')
@@ -186,7 +186,7 @@ def evaluate(symbol,exchange,kind,interval,record=True,include_context=True,entr
             enrich(s,d5,d15,hi,snapshot,frames,symbol)
         except Exception:
             s.setdefault('research',{}).setdefault('warnings',[]).append('Optional extended analysis unavailable')
-        r=s.setdefault('research',{}); r.setdefault('model_version','entry_quote_v1');r['analysis_delay_seconds']=round(max(0,time.time()-(d.datetime.iloc[-1].timestamp()+seconds)),1);r['quote_age_seconds']=round(max(0,time.time()-s.get('entry_quote_at',time.time())),1); radius=.5*abs(s['entry']-s['stop']); r.update(entry_zone_low=s['entry']-radius,entry_zone_high=s['entry']+radius,valid_until=time.time()+300)
+        r=s.setdefault('research',{}); r.setdefault('model_version','short_duration_v2');r['analysis_delay_seconds']=round(max(0,time.time()-(d.datetime.iloc[-1].timestamp()+seconds)),1);r['quote_age_seconds']=round(max(0,time.time()-s.get('entry_quote_at',time.time())),1); radius=.5*abs(s['entry']-s['stop']); r.update(entry_zone_low=s['entry']-radius,entry_zone_high=s['entry']+radius,valid_until=time.time()+300)
         if r['quote_age_seconds']>15:r.setdefault('warnings',[]).append('Quote aged during analysis — revalidate before entry')
         if r['quote_age_seconds']>15 or s.get('entry_moved') or s.get('entry_spread_pct',0)>.15 or any(not v for v in s.get('advisory_checks',{}).values()):
             r.update(category='PREPARE ENTRY',recommendation='Not recommended for immediate entry — qualified for review')
@@ -294,7 +294,7 @@ import threading, scanner, alerts
 _scheduler_stop=threading.Event()
 _scheduler_state={'last_cycle':None,'last_error':None}
 def scheduler_loop():
-    next_scan=0; next_review=0; next_refresh=0; next_watch=0
+    next_scan=0; next_review=0; next_refresh=0; next_watch=0; last_full=None
     while not _scheduler_stop.wait(2):
         now=time.monotonic()
         try:
@@ -304,13 +304,16 @@ def scheduler_loop():
             if now>=next_refresh:
                 next_refresh=now+300
                 pass # separate journal worker
+            state=scanner.status(); batch=state.get('started')
+            if state.get('state')=='done' and batch!=last_full:
+                last_full=batch; next_scan=max(next_scan,now+20); next_watch=now
             if now>=next_scan and not scanner.busy():
-                next_scan=now+300
+                next_scan=now+120
                 kind=os.getenv('AUTO_SCAN_MARKET','crypto'); interval=os.getenv('AUTO_SCAN_INTERVAL','15min')
                 if kind not in ('crypto','stock','both') or interval not in ('5min','15min','1h'):raise ValueError('Invalid scheduler settings')
                 scanner.start(kind,interval,evaluate);_scheduler_state.update(last_cycle=time.time(),last_error=None)
             elif now<next_scan and now>=next_watch and not scanner.busy():
-                next_watch=now+30
+                next_watch=now+15
                 scanner.start_watch(os.getenv('AUTO_SCAN_MARKET','crypto'),os.getenv('AUTO_SCAN_INTERVAL','15min'),evaluate)
         except Exception as e:_scheduler_state['last_error']='Scheduler: '+type(e).__name__
 @app.on_event('startup')
@@ -318,14 +321,14 @@ def launch_scheduler():
     if os.getenv('AUTO_SCAN_ENABLED','false').lower()=='true':
         _scheduler_stop.clear();threading.Thread(target=scheduler_loop,daemon=True).start()
     _scheduler_stop.clear()
-    threading.Thread(target=periodic,args=(positions_review,60,'review_error'),daemon=True).start()
+    threading.Thread(target=periodic,args=(positions_review,30,'review_error'),daemon=True).start()
     threading.Thread(target=periodic,args=(refresh,300,'refresh_error'),daemon=True).start()
     threading.Thread(target=periodic,args=(barrier_review,5,'quote_error'),daemon=True).start()
 @app.on_event('shutdown')
 def stop_scheduler():_scheduler_stop.set()
 @app.get('/api/automation')
 def automation(_=Depends(auth)):
-    return {'enabled':os.getenv('AUTO_SCAN_ENABLED','false').lower()=='true','market':os.getenv('AUTO_SCAN_MARKET','crypto'),'telegram_configured':alerts.configured(),**_scheduler_state}
+    return {'enabled':os.getenv('AUTO_SCAN_ENABLED','false').lower()=='true','market':os.getenv('AUTO_SCAN_MARKET','crypto'),'telegram_configured':alerts.configured(),'scan_seconds':120,'watch_seconds':15,'review_seconds':30,**_scheduler_state}
 @app.post('/api/telegram/test')
 def test_telegram(_=Depends(auth)):
     return {'sent':alerts.send('Market Terminal V6: Telegram connection test. No trade signal.')}
@@ -395,7 +398,10 @@ def position_advice(r,price,stamp):
         warning='PROFIT REVERSAL WARNING';reason='At least 30% of observed favourable movement has been given back; review reducing exposure.'
     elif fraction>0 and move/risk<=-.7:
         warning='LOSS REDUCTION WARNING';reason='At least 70% of planned stop distance consumed; review reducing exposure. Stop hit is not certain.'
-    return {'warning':warning,'reason':reason,'suggested_exit_fraction':fraction if warning else None,'target_progress':progress,'peak_target_progress':peak_progress,'profit_retracement':retrace,'remaining_fraction':max(0,1-booked)}
+    elapsed=max(0,time.time()-a['confirmed_at'])
+    if warning is None and side*(price-r['stop'])>0 and side*(price-r['target'])<0 and elapsed>=1800 and progress<.35:
+        warning='MOMENTUM REVIEW';reason='Trade open over 30 minutes with limited target progress; review momentum. No forced exit.'
+    return {'elapsed_minutes':round(elapsed/60,1),'warning':warning,'reason':reason,'suggested_exit_fraction':fraction if warning and warning!='MOMENTUM REVIEW' else None,'target_progress':progress,'peak_target_progress':peak_progress,'profit_retracement':retrace,'remaining_fraction':max(0,1-booked)}
 
 @app.get('/api/positions/{id}/quote')
 def position_quote(id:str,_=Depends(auth)):
@@ -439,7 +445,7 @@ def barrier_review():
         else:
             advice=position_advice(r,price,stamp)
             if advice.get('warning'):
-                alerts.notify('advice:'+advice['warning']+':'+r['id']+':'+str(a['confirmed_at']),f"Market Terminal | {advice['warning']}: {r['symbol']}\n{advice['reason']}\nReview reducing {advice['suggested_exit_fraction']*100:.0f}% of original position. No order placed.")
+                alerts.notify('advice:'+advice['warning']+':'+r['id']+':'+str(a['confirmed_at']),f"Market Terminal | {advice['warning']}: {r['symbol']}\n{advice['reason']}\n"+(f"Review reducing {advice['suggested_exit_fraction']*100:.0f}% of original position. " if advice.get('suggested_exit_fraction') is not None else '')+'No order placed.')
 
 
 class ExitCorrection(BaseModel):
