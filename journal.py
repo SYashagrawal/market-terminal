@@ -10,6 +10,28 @@ def db():
     finally:c.close()
 def list_rows():
     with db() as c:return [json.loads(r['payload']) for r in c.execute('SELECT payload FROM journal ORDER BY rowid DESC')]
+def get_row(id):
+    """Primary-key lookup; avoids parsing the whole table."""
+    with db() as c:
+        x=c.execute('SELECT payload FROM journal WHERE id=?',(id,)).fetchone()
+    return json.loads(x[0]) if x else None
+def open_rows():
+    """Confirmed positions not yet closed. SQL prefilter skips hypothetical/paper rows before JSON parsing."""
+    with db() as c:
+        rows=[json.loads(x[0]) for x in c.execute("SELECT payload FROM journal WHERE payload LIKE '%\"actual\": {%' ORDER BY rowid DESC")]
+    return [r for r in rows if r.get('actual') and r['actual'].get('exit') is None]
+def update_excursion(id,move):
+    """Persist maximum favourable / adverse price move (price units, side-adjusted) so restarts do not reset them.
+    Stored at top level (not inside 'actual') so it can never invalidate close/review comparisons."""
+    import math
+    if not math.isfinite(move):return None
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE'); x=c.execute('SELECT payload FROM journal WHERE id=?',(id,)).fetchone()
+        if not x:return None
+        r=json.loads(x[0]); m=r.get('mfe') or {'peak_move':0.0,'trough_move':0.0}
+        peak=max(m['peak_move'],move); trough=min(m['trough_move'],move)
+        if peak==m['peak_move'] and trough==m['trough_move'] and r.get('mfe'):return m
+        r['mfe']={'peak_move':peak,'trough_move':trough,'updated':time.time()};save(c,r);return r['mfe']
 def save(c,r):c.execute('INSERT OR REPLACE INTO journal VALUES (?,?)',(r['id'],json.dumps(r,allow_nan=False)))
 def record(kind,symbol,exchange,interval,s,stamp,publication=None):
     if s['direction']=='WAIT':return None
