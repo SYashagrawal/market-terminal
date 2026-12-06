@@ -199,7 +199,11 @@ def evaluate(symbol,exchange,kind,interval,record=True,include_context=True,entr
     trade_id=None
     if record:
         journal.advance(kind,symbol,exchange,interval,d,seconds)
-        trade_id=journal.record(kind,symbol,exchange,interval,s,str(d.datetime.iloc[-1]))
+        if kind=='crypto' and s['direction']!='WAIT':
+            scanner.attach_probability(s,kind,interval)
+            if scanner.ready(s,kind):trade_id=journal.record(kind,symbol,exchange,interval,s,str(d.datetime.iloc[-1]),publication='manual-ready-v2')
+            else:scanner.track_paper({'signal':s,'symbol':symbol,'exchange':exchange,'as_of':str(d.datetime.iloc[-1])},kind,interval)
+        else:trade_id=journal.record(kind,symbol,exchange,interval,s,str(d.datetime.iloc[-1]))
     return {'symbol':symbol,'exchange':exchange,'currency':meta.get('currency'),'as_of':str(d.datetime.iloc[-1]),'age_seconds':int(age),'entry_interval':analysis_interval,'management_interval':interval,'data_status':'Completed REST candles; not live executable quotes','signal':s,'news':news,'fundamentals':overview,'warnings':warnings,'backtest':simulate(d,hi,seconds,hi_seconds, float(os.getenv('SCAN_ROUND_TRIP_BPS','20')),kind=kind) if record else None,'trade_id':trade_id,'quote':snapshot,'leverage':3 if kind=='crypto' else 1,'candles':[{'time':str(r.datetime),'close':float(r.close)} for r in d.tail(100).itertuples()]}
 
 @app.get('/api/journal')
@@ -329,6 +333,7 @@ def launch_scheduler():
     threading.Thread(target=periodic,args=(positions_review,30,'review_error'),daemon=True).start()
     threading.Thread(target=periodic,args=(refresh,300,'refresh_error'),daemon=True).start()
     threading.Thread(target=periodic,args=(barrier_review,5,'quote_error'),daemon=True).start()
+    if os.getenv('AUTO_SCAN_ENABLED','false').lower()=='true':threading.Thread(target=periodic,args=(scanner.level_poll,10,'level_watch_error'),daemon=True).start()
 @app.on_event('shutdown')
 def stop_scheduler():_scheduler_stop.set()
 @app.get('/api/automation')
@@ -403,6 +408,8 @@ def position_advice(r,price,stamp):
         warning='PROFIT REVERSAL WARNING';reason='At least 30% of observed favourable movement has been given back; review reducing exposure.'
     elif fraction>0 and move/risk<=-.7:
         warning='LOSS REDUCTION WARNING';reason='At least 70% of planned stop distance consumed; review reducing exposure. Stop hit is not certain.'
+    cost_R=r.get('estimated_round_trip_cost_R'); estimated_cost=float(cost_R)*abs(r['entry']-r['stop']) if cost_R is not None else None
+    if warning and estimated_cost is not None and move<=estimated_cost and move>0:reason+=' Gross gain may not cover estimated round-trip costs.'
     elapsed=max(0,time.time()-a['confirmed_at'])
     if warning is None and side*(price-r['stop'])>0 and side*(price-r['target'])<0 and elapsed>=1800 and progress<.35:
         warning='MOMENTUM REVIEW';reason='Trade open over 30 minutes with limited target progress; review momentum. No forced exit.'
