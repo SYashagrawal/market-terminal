@@ -7,6 +7,8 @@ from fastapi.responses import FileResponse
 from engine import indicators,strict_indicators,strict_signal,backtest
 from providers import catalog,instrument,native_bars,SECONDS,quote
 import journal
+from security import request_allowed
+from fastapi.responses import JSONResponse
 import intelligence
 from strategy import features,decide,simulate
 from research_plus import entry_plan, enrich, optional_frames
@@ -21,6 +23,12 @@ async def no_cache(request,call_next):
     response=await call_next(request)
     if request.url.path.startswith('/api/'):response.headers['Cache-Control']='no-store'
     return response
+@app.middleware('http')
+async def same_origin_guard(request,call_next):
+    host=request.headers.get('x-forwarded-host') or request.headers.get('host','')
+    if not request_allowed(request.method,{k.lower():v for k,v in request.headers.items()},host.split(',')[0].strip()):
+        return JSONResponse({'detail':'Cross-site request blocked'},status_code=403)
+    return await call_next(request)
 @app.get('/health')
 def health(): return {'ok':True}
 @app.get('/')
@@ -145,6 +153,7 @@ def evaluate(symbol,exchange,kind,interval,record=True,include_context=True,entr
                 if symbol!='BTCUSD':optional_frames('BTCUSD',exchange,market_bars,('15min',))
         extra_gates(s,snapshot,kind)
         if s.get('cost_warning'):warnings.append(s['cost_warning'])
+        if s.get('funding_note'):warnings.append(s['funding_note'])
     s.setdefault('hard_checks',{}).update({k:v for k,v in s['votes'].items() if k not in s.get('technical_checks',{}) and k not in s.get('advisory_checks',{})})
     if kind=='crypto' and s['direction']!='WAIT' and include_context:
         frames=optional_frames(symbol,exchange,market_bars,('5min','15min','1min','4h','1day','1h'))
@@ -244,13 +253,13 @@ _review_lock=__import__('threading').Lock()
 @app.post('/api/positions/review')
 def positions_review(_=Depends(auth)):
     if not _review_lock.acquire(blocking=False):
-        rows=[r for r in journal.list_rows() if r.get('actual') and r['actual'].get('exit') is None];return {'positions':[dict(r.get('latest_review') or {'id':r['id'],'symbol':r['symbol'],'action':'UNAVAILABLE','reasons':['Technical review in progress'], 'stop':r['stop'],'target':r['target'],'checked_at':None}) for r in rows[:10]],'remaining':max(0,len(rows)-10),'cached':True,'server_time':time.time()}
+        rows=journal.open_rows();return {'positions':[dict(r.get('latest_review') or {'id':r['id'],'symbol':r['symbol'],'action':'UNAVAILABLE','reasons':['Technical review in progress'], 'stop':r['stop'],'target':r['target'],'checked_at':None}) for r in rows[:10]],'remaining':max(0,len(rows)-10),'cached':True,'server_time':time.time()}
     try:return _positions_review()
     finally:_review_lock.release()
 
 def _positions_review():
     from monitor import review
-    rows=[r for r in journal.list_rows() if r.get('actual') and r['actual'].get('exit') is None]
+    rows=journal.open_rows()
     results=[]
     for r in rows[:10]:
         k,s,e,i=(r[x] for x in ('kind','symbol','exchange','interval'))
@@ -345,7 +354,7 @@ def test_telegram(_=Depends(auth)):
 
 @app.get('/api/positions/{trade_id}/chart')
 def position_chart(trade_id:str,interval:str=Query('5min',pattern='^(5min|15min|1h)$'),_=Depends(auth)):
-    r=next((x for x in journal.list_rows() if x['id']==trade_id),None)
+    r=journal.get_row(trade_id)
     if not r or not r.get('actual') or r['actual'].get('exit') is not None:
         raise HTTPException(404,'Confirmed open position not found')
     k,s,e=(r[x] for x in ('kind','symbol','exchange'))
@@ -372,7 +381,7 @@ def periodic(fn,interval,key):
         if _scheduler_stop.wait(interval):break
 
 def open_row(id):
-    r=next((r for r in journal.list_rows() if r['id']==id),None)
+    r=journal.get_row(id)
     if not r or not r.get('actual') or r['actual'].get('exit') is not None:raise HTTPException(404,'Open journal position not found')
     return r
 
@@ -394,8 +403,10 @@ def position_advice(r,price,stamp):
     if risk<=0 or reward<=0:return {'warning':None}
     move=side*(price-entry); key=(r['id'],a['confirmed_at'])
     with _peak_lock:
-        old=_peaks.get(key,(0.0,0.0))
-        peak=max(old[0],move);_peaks[key]=(peak,max(old[1],stamp))
+        old=_peaks.get(key,(0.0,0.0)); stored=float((r.get('mfe') or {}).get('peak_move',0.0))
+        peak=max(old[0],stored,move);_peaks[key]=(peak,max(old[1],stamp))
+    try:journal.update_excursion(r['id'],move)   # persisted; never lets storage errors break advice
+    except Exception:pass
     progress=move/reward; peak_progress=peak/reward
     retrace=(peak-move)/peak if peak>0 else 0
     booked=sum(f['fraction'] for f in a.get('partials',[]))
@@ -424,7 +435,7 @@ def position_quote(id:str,_=Depends(auth)):
 def position_close(id:str,_=Depends(auth)):
     # Idempotent full journal closure; never sends an exchange order.
     try:
-        r=next((row for row in journal.list_rows() if row['id']==id),None)
+        r=journal.get_row(id)
         if not r or not r.get('actual'):raise HTTPException(404,'Open journal position not found')
         if r['actual'].get('exit') is not None:return r
         price,stamp=fresh_exit(r)
@@ -440,7 +451,7 @@ def position_close(id:str,_=Depends(auth)):
 
 
 def barrier_review():
-    rows=journal.list_rows()
+    rows=journal.open_rows()
     keys={(r['id'],r['actual']['confirmed_at']) for r in rows if r.get('actual') and r['actual'].get('exit') is None}
     with _peak_lock:
         for key in list(_peaks):
