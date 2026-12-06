@@ -4,7 +4,7 @@ import requests,pandas as pd
 import upstox_data as up
 from fastapi import HTTPException
 DELTA='https://api.india.delta.exchange/v2'; KITE='https://api.kite.trade'; TD='https://api.twelvedata.com'
-SECONDS={'5min':300,'15min':900,'1h':3600,'1day':86400}
+SECONDS={'1min':60,'4h':14400,'5min':300,'15min':900,'1h':3600,'1day':86400}
 _rate_lock=threading.Lock()
 _last={}
 def get(url,params=None,headers=None,csv=False):
@@ -63,7 +63,7 @@ def native_bars(kind,symbol,exchange,interval,bucket):
     p=instrument(kind,symbol,exchange); sec=SECONDS[interval]; now=int(time.time())
     if kind=='crypto':
         if p['type']!='perpetual_futures':raise HTTPException(422,'Analysis supports linear perpetual futures only; other products listed for discovery')
-        raw=get(DELTA+'/history/candles',{'symbol':symbol,'resolution':{'5min':'5m','15min':'15m','1h':'1h','1day':'1d'}[interval],'start':now-sec*450,'end':now})
+        raw=get(DELTA+'/history/candles',{'symbol':symbol,'resolution':{'1min':'1m','4h':'4h','5min':'5m','15min':'15m','1h':'1h','1day':'1d'}[interval],'start':now-sec*450,'end':now})
         d=pd.DataFrame(raw['result']); d['datetime']=pd.to_datetime(d.time,unit='s',utc=True)
     elif up.enabled():
         d=up.candles(p,interval)
