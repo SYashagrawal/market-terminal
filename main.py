@@ -9,6 +9,7 @@ from providers import catalog,instrument,native_bars,SECONDS,quote
 import journal
 import intelligence
 from strategy import features,decide,simulate
+from research_plus import entry_plan, enrich, optional_frames
 from pydantic import BaseModel,Field
 app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None); security=HTTPBasic()
 def auth(c:HTTPBasicCredentials=Depends(security)):
@@ -88,7 +89,7 @@ def analyze(symbol:str=Query('BTCUSD',pattern=r'^[A-Za-z0-9./:_&-]{1,80}$'),exch
     return evaluate(symbol,exchange,kind,interval)
 
 def evaluate(symbol,exchange,kind,interval,record=True,include_context=True,entry_interval=None):
-    if entry_interval is not None and (kind!='crypto' or interval!='15min' or entry_interval!='5min' or record):raise ValueError('Early entry is scanner-only, with 15min position management')
+    if entry_interval is not None and (kind!='crypto' or interval!='15min' or entry_interval not in ('1min','5min') or record):raise ValueError('Early entry is scanner-only, with 15min position management')
     analysis_interval=entry_interval or interval
     symbol=symbol.upper(); p=instrument(kind,symbol,exchange); d,meta=market_bars(kind,symbol,exchange,analysis_interval); hi,_=market_bars(kind,symbol,exchange,{'5min':'15min','15min':'1h','1h':'1day','1day':'1day'}[interval]); news,sent,fund,overview,warnings=context(symbol[:-3]+'/USD' if kind=='crypto' and symbol.endswith('USD') else symbol,kind,exchange) if include_context else ([],None,None,{},[])
     s=decide(features(d).iloc[-1],features(hi).iloc[-1],sent,fund,kind,p.get('tick'))
@@ -98,6 +99,7 @@ def evaluate(symbol,exchange,kind,interval,record=True,include_context=True,entr
     if age>seconds*2.2 or age<seconds or not hi_seconds<=hi_age<=2.2*hi_seconds or interval=='1day':
         s['votes']['Fresh completed candles']=False; s['failed'].append('Fresh completed candles'); warnings.append('Signal suppressed: stale/incomplete data or daily higher timeframe unavailable' ); s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None)
     setup=None
+    if entry_interval=='5min':optional_frames(symbol,exchange,market_bars,('1min',))
     if entry_interval and s['direction']!='WAIT':
         # The faster entry uses the original one-hour context and requires a fresh
         # completed 15-minute candle with directional EMA alignment. No change to
@@ -106,11 +108,11 @@ def evaluate(symbol,exchange,kind,interval,record=True,include_context=True,entr
         sr=features(setup).iloc[-1]; side=1 if s['direction']=='LONG' else -1
         setup_age=(pd.Timestamp.now(tz='UTC')-setup.datetime.iloc[-1]).total_seconds()
         gates={'Early entry: fresh 15min trend aligned':bool(900<=setup_age<=1980 and side*(sr.ema20-sr.ema50)>0),
-               'Early entry: completed 5min trigger':bool(s['technical_checks'].get('Strategy trigger') and s['technical_checks'].get('Directional candle'))}
+               'Early entry: completed candle trigger':bool(s['technical_checks'].get('Strategy trigger') and s['technical_checks'].get('Directional candle'))}
         s['votes'].update(gates)
         s['failed'].extend(k for k,v in gates.items() if not v)
         if not all(gates.values()):s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None)
-        warnings.append('Early entry: completed 5min trigger, 15min trend and 1h context; position review remains 15min')
+        warnings.append(f'Early entry: completed {analysis_interval} trigger, 15min trend and 1h context; position review remains 15min')
     if kind=='stock':
         from datetime import datetime,time as dt_time
         from zoneinfo import ZoneInfo
@@ -125,29 +127,31 @@ def evaluate(symbol,exchange,kind,interval,record=True,include_context=True,entr
     if kind in ('crypto','stock'):
         try:
             snapshot=quote(kind,symbol,exchange); bid=snapshot['bid']; ask=snapshot['ask']; mid=(bid+ask)/2
-            qok=bool(0<bid<=ask and 0<=time.time()-snapshot['timestamp']<=90 and (ask-bid)/mid<=.0015 and abs(mid-float(d.close.iloc[-1]))<=.75*s['atr'])
+            qok=bool(0<bid<=ask and 0<=time.time()-snapshot['timestamp']<=90 and (kind=='crypto' or ((ask-bid)/mid<=.0015 and abs(mid-float(d.close.iloc[-1]))<=.75*s['atr'])))
         except (HTTPException,KeyError,ValueError,TypeError,IndexError,ZeroDivisionError):qok=False
-        s['votes']['Fresh narrow-spread quote near entry']=qok
+        quote_check='Fresh valid executable quote' if kind=='crypto' else 'Fresh narrow-spread quote near entry'
+        s['votes'][quote_check]=qok
         if not qok:
-            s['failed'].append('Fresh narrow-spread quote near entry'); s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None); warnings.append('Quote missing, stale, wide spread or price moved too far')
+            s['failed'].append(quote_check); s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None); warnings.append('Quote unavailable or invalid; stock spread/deviation safeguards also apply')
         s['score']=s.get('technical_score',sum(s['votes'].values()))
     if s['direction']!='WAIT' and snapshot:
         from scanner import extra_gates
+        if kind=='crypto':
+            entry_plan(s,snapshot,p.get('tick'),float(d.close.iloc[-1]))
+            if not include_context:
+                # Warm optional candles during the baseline scan; never wait on them.
+                optional_frames(symbol,exchange,market_bars,('5min',))
+                if symbol!='BTCUSD':optional_frames('BTCUSD',exchange,market_bars,('15min',))
         extra_gates(s,snapshot,kind)
         if s.get('cost_warning'):warnings.append(s['cost_warning'])
-    s.setdefault('hard_checks',{}).update({k:v for k,v in s['votes'].items() if k not in s.get('technical_checks',{})})
+    s.setdefault('hard_checks',{}).update({k:v for k,v in s['votes'].items() if k not in s.get('technical_checks',{}) and k not in s.get('advisory_checks',{})})
     if kind=='crypto' and s['direction']!='WAIT' and include_context:
-        def optional(iv,sym=symbol):
-            try:
-                frame,_=market_bars(kind,sym,exchange,iv)
-                if not SECONDS[iv]<=(pd.Timestamp.now(tz='UTC')-frame.datetime.iloc[-1]).total_seconds()<=2.2*SECONDS[iv]:return None
-                return frame
-            except Exception:return None
-        # Additional data only for otherwise eligible candidates, not every token.
-        d5=d if analysis_interval=='5min' else optional('5min')
-        d15=d if analysis_interval=='15min' else setup if setup is not None else optional('15min')
+        frames=optional_frames(symbol,exchange,market_bars,('5min','15min','1min','4h'))
+        btc_frames=optional_frames('BTCUSD',exchange,market_bars,('15min',)) if symbol!='BTCUSD' else frames
+        d5=d if analysis_interval=='5min' else frames.get('5min')
+        d15=d if analysis_interval=='15min' else setup if setup is not None else frames.get('15min')
         try:
-            s['research']=intelligence.assess(s,d5,d15,d15 if symbol=='BTCUSD' else optional('15min','BTCUSD'))
+            s['research']=intelligence.assess(s,d5,d15,d15 if symbol=='BTCUSD' else btc_frames.get('15min'))
         except Exception:
             s['research']={'category':'HIGH RISK WATCHLIST','volatility':'Unknown','warnings':['Additional research unavailable; review manually']} 
         if s.get('entry') and s.get('stop'):
@@ -158,17 +162,35 @@ def evaluate(symbol,exchange,kind,interval,record=True,include_context=True,entr
             try:
                 snapshot=quote(kind,symbol,exchange)
                 bid,ask,stamp=map(float,(snapshot['bid'],snapshot['ask'],snapshot['timestamp']))
-                if not 0<bid<=ask or not 0<=time.time()-stamp<=15 or (ask-bid)/((ask+bid)/2)>.0015:raise ValueError('Invalid quote')
+                if not 0<bid<=ask or not 0<=time.time()-stamp<=15 :raise ValueError('Invalid quote')
                 from scanner import extra_gates
+                entry_plan(s,snapshot,p.get('tick'),float(d.close.iloc[-1]))
                 extra_gates(s,snapshot,kind)
             except Exception:
                 s['failed'].append('Fresh quote unavailable after entry checks');s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None)
+            else:
+                try:
+                    refreshed=intelligence.assess(s,d5,d15,d15 if symbol=='BTCUSD' else btc_frames.get('15min'))
+                    s['research'].update(refreshed);intelligence.gate(s)
+                except Exception:pass
         if s['direction']!='WAIT':
-            rows=journal.list_rows();warnings.extend(intelligence.capital_context(rows)['warnings'])
-        if s['direction']!='WAIT' and intelligence.cooldown(rows,symbol,kind,exchange):
-            warning='Same-token loss in last 60 minutes — cooldown advised; review before entry'
-            warnings.append(warning);s['research']['warnings'].append(warning)
-            s['research']['recommendation']='Not recommended for immediate entry — recent loss'
+            try:
+                rows=journal.list_rows();warnings.extend(intelligence.capital_context(rows)['warnings'])
+                if intelligence.cooldown(rows,symbol,kind,exchange):
+                    warning='Same-token loss in last 60 minutes — cooldown advised; review before entry'
+                    warnings.append(warning);s['research']['warnings'].append(warning)
+                    s['research']['recommendation']='Not recommended for immediate entry — recent loss'
+            except Exception:warnings.append('Optional account risk context unavailable')
+    if kind=='crypto' and s['direction']!='WAIT' and include_context:
+        try:
+            enrich(s,d5,d15,hi,snapshot,frames,symbol)
+        except Exception:
+            s.setdefault('research',{}).setdefault('warnings',[]).append('Optional extended analysis unavailable')
+        r=s.setdefault('research',{}); r.setdefault('model_version','entry_quote_v1');r['analysis_delay_seconds']=round(max(0,time.time()-(d.datetime.iloc[-1].timestamp()+seconds)),1);r['quote_age_seconds']=round(max(0,time.time()-s.get('entry_quote_at',time.time())),1); radius=.5*abs(s['entry']-s['stop']); r.update(entry_zone_low=s['entry']-radius,entry_zone_high=s['entry']+radius,valid_until=time.time()+300)
+        if r['quote_age_seconds']>15:r.setdefault('warnings',[]).append('Quote aged during analysis — revalidate before entry')
+        if r['quote_age_seconds']>15 or s.get('entry_moved') or s.get('entry_spread_pct',0)>.15 or any(not v for v in s.get('advisory_checks',{}).values()):
+            r.update(category='PREPARE ENTRY',recommendation='Not recommended for immediate entry — qualified for review')
+        warnings.extend(w for w in r.get('warnings',[]) if w not in warnings)
     trade_id=None
     if record:
         journal.advance(kind,symbol,exchange,interval,d,seconds)
@@ -180,11 +202,13 @@ def history(_=Depends(auth)):
     rows=journal.list_rows(); resolved=[r for r in rows if r['status'] in ('TARGET','STOP')]; return {'trades':rows,'capital':intelligence.capital_context(rows),'summary':{'signals':len(rows),'targets':sum(r['status']=='TARGET' for r in rows),'stops':sum(r['status']=='STOP' for r in rows),'resolved_win_rate_pct':round(100*sum(r['status']=='TARGET' for r in resolved)/len(resolved),2) if resolved else None,'gross_R':round(sum(r['result_R'] for r in resolved),3),'manual_execution_records':sum(r['actual'] is not None for r in rows)}}
 @app.post('/api/journal/refresh')
 def refresh(_=Depends(auth)):
-    errors=[]; keys={(r['kind'],r['symbol'],r['exchange'],r['interval']) for r in journal.list_rows() if r['status'] in ('PENDING','OPEN')}
-    for k,s,e,i in sorted(keys)[:20]:
+    errors=[]; keys=journal.pending_groups()
+    for k,s,e,i in keys[:20]:
         try:d,_=market_bars(k,s,e,i);journal.advance(k,s,e,i,d,SECONDS[i])
         except Exception:errors.append(f'{s}: data unavailable')
+        finally:journal.mark_group_checked((k,s,e,i))
     return {'errors':errors,'remaining_groups':max(0,len(keys)-20)}
+
 class Execution(BaseModel):
     entry:float=Field(gt=0,allow_inf_nan=False)
     exit:float|None=Field(default=None,gt=0,allow_inf_nan=False)
