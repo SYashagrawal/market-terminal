@@ -27,7 +27,9 @@ def extra_gates(s,q,kind):
         try: funding=float(raw)
         except (TypeError,ValueError): funding=float('nan')
         # Delta funding field is percentage points; flag expensive crowded side.
-        gates['Funding not excessively adverse']=math.isfinite(funding) and funding*side<=.05
+        # Missing funding is optional data (brief §24): note it, do not fail. Known extreme adverse funding still fails.
+        gates['Funding not excessively adverse']=(not math.isfinite(funding)) or funding*side<=.05
+        if not math.isfinite(funding):s['funding_note']='Funding rate unavailable; funding cost not assessed'
     s['votes'].update(gates);s['failed']=[k for k,v in s['votes'].items() if not v];s['score']=s.get('technical_score',sum(s['votes'].values()));s.setdefault('advisory_checks' if kind=='crypto' else 'hard_checks',{}).update(gates)
     s['estimated_round_trip_cost_R']=cost/risk
     s['net_reward_risk']=(3-cost/risk)/(1+cost/risk)
@@ -57,7 +59,7 @@ def prefilter(kind):
             else:
                 import pandas as pd
                 bid=num(q['depth']['buy'][0]['price']);ask=num(q['depth']['sell'][0]['price']);turnover=num(q.get('volume'))*num(q.get('last_price'));t=pd.Timestamp(q['timestamp']);stamp=(t.tz_localize('Asia/Kolkata') if t.tzinfo is None else t).timestamp()
-            if not (0<bid<=ask and 0<=time.time()-stamp<=90 and (kind=='crypto' or (ask-bid)/((ask+bid)/2)<=.0015) and turnover>=(100000 if kind=='crypto' else 10000000)):continue
+            if not (0<bid<=ask and 0<=time.time()-stamp<=90 and (ask-bid)/((ask+bid)/2)<=(float(os.getenv('MAX_CRYPTO_SPREAD_PCT','1'))/100 if kind=='crypto' else .0015) and turnover>=(100000 if kind=='crypto' else 10000000)):continue
             eligible.append((turnover,p))
         except (KeyError,TypeError,ValueError,IndexError):missing+=1
     eligible.sort(key=lambda x:-x[0]);return rows,eligible,missing
