@@ -51,7 +51,7 @@ def decide(r,h,sentiment=None,fundamental=None,kind='crypto',tick=None):
         higher=side*(h.ema20-h.ema50)>0
         market_trend='BULLISH' if h.ema20>h.ema50 else 'BEARISH' if h.ema20<h.ema50 else 'SIDEWAYS'
         hard={'Valid price levels':common['Valid price levels'],
-              'Finite technical inputs':all(math.isfinite(float(v)) for v in (p,a,r.ema20,r.ema50,h.ema20,h.ema50,r.macd,r.prev_macd,r.rsi,r.adx,r.volume_ratio,r.range_high,r.range_low,r.open,r.prev_close)),
+              'Finite technical inputs':a>0 and all(math.isfinite(float(v)) for v in (p,a,r.ema20,r.ema50,h.ema20,h.ema50,r.macd,r.prev_macd,r.rsi,r.adx,r.volume_ratio,r.range_high,r.range_low,r.open,r.prev_close)),
               'Volatility within broad safety range':bool(p>0 and .0003<=a/p<=.10),
               'News not opposing':common['News not opposing'],
               'Fundamentals not opposing':common['Fundamentals not opposing']}
@@ -63,12 +63,12 @@ def decide(r,h,sentiment=None,fundamental=None,kind='crypto',tick=None):
                     'Room to target':common['Room to target'],'Directional candle':directional}
             checks={k:bool(v) for k,v in checks.items()}
             hard={k:bool(v) for k,v in hard.items()}
-            n=sum(checks.values()); ok=all(hard.values()) and n>=minimum
+            n=sum(checks.values()); ok=all(v for k,v in hard.items() if kind!='crypto' or k in ('Valid price levels','Finite technical inputs')) and n>=minimum
             choices.append(dict(name=name,side=side,entry=entry,stop=stop,target=target,checks=checks,hard=hard,n=n,ok=ok,trigger=bool(triggers[name]),market_trend=market_trend,alignment='WITH TREND' if higher else 'COUNTER TREND' if market_trend!='SIDEWAYS' else 'NEUTRAL',specific=sum(bool(v) for v in g.values())/len(g)))
     choices.sort(key=lambda x:(x['ok'],x['n'],x['trigger'],x['specific']),reverse=True)
     x=choices[0]; ok=x['ok']; side=x['side']; n=x['n']; gates={**x['checks'],**x['hard']}
     failed=[k for k,v in gates.items() if not v]
-    return dict(direction=('LONG' if side==1 else 'SHORT') if ok else 'WAIT',strategy=x['name'] if x['trigger'] else 'General technical candidate',entry=x['entry'] if ok else None,stop=x['stop'] if ok else None,target=x['target'] if ok else None,risk_reward=3 if ok else None,score=n,technical_score=n,technical_total=10,technical_score_pct=n*10,technical_checks=x['checks'],hard_checks=x['hard'],minimum_tests=minimum,market_trend=x['market_trend'],trend_alignment=x['alignment'],votes=gates,failed=failed,atr=a,rsi=float(r.rsi),regime='TRENDING' if r.adx>=25 else 'MIXED',strategy_matches=[v['name'] for v in choices if v['ok'] and v['trigger']],strategy_diagnostics={f"{v['name']}:{v['side']}":[k for k,b in v['checks'].items() if not b] for v in choices})
+    return dict(direction=('LONG' if side==1 else 'SHORT') if ok else 'WAIT',strategy=x['name'] if x['trigger'] else 'General technical candidate',entry=x['entry'] if ok else None,stop=x['stop'] if ok else None,target=x['target'] if ok else None,risk_reward=3 if ok else None,score=n,technical_score=n,technical_total=10,technical_score_pct=n*10,technical_checks=x['checks'],hard_checks={k:v for k,v in x['hard'].items() if kind!='crypto' or k in ('Valid price levels','Finite technical inputs')},advisory_checks={k:v for k,v in x['hard'].items() if kind=='crypto' and k not in ('Valid price levels','Finite technical inputs')},minimum_tests=minimum,market_trend=x['market_trend'],trend_alignment=x['alignment'],votes=gates,failed=failed,atr=a,rsi=float(r.rsi),regime='TRENDING' if r.adx>=25 else 'MIXED',strategy_matches=[v['name'] for v in choices if v['ok'] and v['trigger']],strategy_diagnostics={f"{v['name']}:{v['side']}":[k for k,b in v['checks'].items() if not b] for v in choices})
 
 def simulate(d, higher, seconds, hi_seconds, cost_bps=20,kind="crypto"):
     """Technical-only, chronological next-open simulation; no historical spread/news/funding."""
