@@ -28,7 +28,8 @@ def signal(t):
     s=t['signal']
     key='signal:'+str(t['trade_id'])
     if t.get('kind')=='crypto':
-        if s.get('research',{}).get('category')!='ENTRY READY':return 'watchlist only'
+        r=s.get('research',{});wp=r.get('win_probability') or {};pct=wp.get('raw_pct',wp.get('pct'))
+        if r.get('category')!='ENTRY READY' or s.get('technical_score',0)<7 or wp.get('sample',0)<20 or pct is None or not float(pct)>60:return 'watchlist only'
         key='ready:'+hashlib.sha256(f"{t['exchange']}:{t['symbol']}:{s['direction']}:{t.get('entry_interval')}:{t.get('as_of')}".encode()).hexdigest()[:24]
     return notify(key,f"Market Terminal V6 | RESEARCH SETUP\n{t['exchange']} {t['symbol']} {s['direction']}\nStrategy: {s.get('strategy','unspecified')}\nTechnical checks: {s.get('technical_score','?')}/10 ({s.get('technical_score_pct','?')}% agreement, NOT win probability)\nHigher timeframe: {s.get('market_trend','unknown')} | {s.get('trend_alignment','unknown')}\nPassed: {', '.join(k for k,v in s.get('technical_checks',{}).items() if v)}\nFailed: {', '.join(k for k,v in s.get('technical_checks',{}).items() if not v) or 'None'}\nSignal ID: {t['trade_id']}\nEntry: {s['entry']:.10g}\nStop: {s['stop']:.10g}\nTarget: {s['target']:.10g}\nGross R:R 1:3 | Estimated net reward/risk: {s.get('net_reward_risk',0):.2f}\nLeverage cap: {3 if t['kind']=='crypto' else 1}x\nRevalidate price before entry. Not an executed order.\n"+'; '.join(t.get('warnings',[]))+research_text(s))
 
