@@ -73,7 +73,7 @@ def busy():
 def start(kind,interval,evaluate):
     with _lock:
         if _state.get('state')=='running' or _state.get('fast_running'):return copy.deepcopy(_state)
-        _state.clear();_state.update(state='running',market=kind,interval=interval,progress={},errors=[],results=[],rejections={},watchlist=[],started=time.time())
+        _state.clear();_state.update(state='running',market=kind,interval=interval,progress={},errors=[],results=[],rejections={},watchlist=[],pending_entries=[],started=time.time())
     threading.Thread(target=run,args=(kind,interval,evaluate),daemon=True).start();return status()
 
 def timing_gate(s,kind):
@@ -81,33 +81,43 @@ def timing_gate(s,kind):
     return
 
 def attach_probability(s,kind,interval,entry_interval=None):
-    # Research only. Never changes direction, price levels, or qualification.
-    # Historical target/stop frequency among comparable resolved signals, not a calibrated forecast.
-    result={'pct':None,'sample':0,'method':'Historical comparable resolved signals; not calibrated'}
+    """Broader historical fallback; never invent probabilities or gate signals."""
+    r=s.setdefault('research',{});r['probability_entry_interval']=entry_interval or interval
+    result={'pct':None,'sample':0,'method':'No sufficient comparable 30-minute outcomes; not a calibrated forecast'}
     try:
-        r=s.setdefault('research',{}); r['probability_entry_interval']=entry_interval or interval
-        checks=s.get('technical_checks',{}); vol=r.get('volatility'); btc=r.get('btc_trend')
-        if vol in (None,'Unknown') or btc in (None,'Unavailable'):raise ValueError('Missing context')
-        def bucket(v):return 'low' if v in ('Very low','Low') else 'moderate' if v=='Moderate' else 'high' if v in ('High','Very high','Extreme') else None
-        matches={}
-        for h in journal.list_rows():
-            hr=h.get('research') or {}; hc=h.get('technical_checks') or {}
-            if r.get('model_version')!=hr.get('model_version'):continue
-            if h.get('status') not in (('TARGET','STOP','TIMEOUT') if r.get('model_version')=='short_duration_v2' else ('TARGET','STOP')) or h.get('kind')!=kind or h.get('direction')!=s.get('direction') or h.get('interval')!=interval:continue
-            if hr.get('entry_timing')!=r.get('entry_timing') or hr.get('market_regime')!=r.get('market_regime'):continue
-            if r.get('model_version') and (r.get('quality_score') is None or hr.get('quality_score') is None or abs(r['quality_score']-hr['quality_score'])>15):continue
-            if hr.get('probability_entry_interval')!=r['probability_entry_interval'] or bucket(hr.get('volatility'))!=bucket(vol) or hr.get('btc_trend')!=btc:continue
-            if h.get('technical_score') is None or abs(h['technical_score']-s['technical_score'])>1 or h.get('trend_alignment')!=s.get('trend_alignment'):continue
-            keys=('Momentum aligned or improving','Strategy trigger','Room to target')
-            if any(k not in hc or k not in checks or hc[k]!=checks[k] for k in keys):continue
+        rows=journal.list_rows(); pool={}
+        for h in rows:
+            hr=h.get('research') or {}
+            if h.get('kind')!=kind or h.get('direction')!=s.get('direction') or h.get('status') not in ('TARGET','STOP','TIMEOUT') or hr.get('model_version')!='short_duration_v2':continue
+            if hr.get('readiness_model')=='quality_v1' and hr.get('category')!='ENTRY READY':continue
             key=(h['symbol'],h['exchange'],h['as_of'],h['direction'])
-            if key not in matches or h['created']<matches[key]['created']:matches[key]=h
-        n=len(matches); wins=sum(h['status']=='TARGET' for h in matches.values());result.update(sample=n,wins=wins,method='Historical target before stop within approximately 30 minutes; timeouts count as no target; not calibrated' if r.get('model_version')=='short_duration_v2' else result['method'])
+            if key not in pool or h['created']<pool[key]['created']:pool[key]=h
+        base=list(pool.values())
+        def same_vol(h):return (h.get('research') or {}).get('volatility')==r.get('volatility')
+        def same_score(h):return abs((h.get('technical_score') or 0)-s.get('technical_score',0))<=1
+        def same_model(h):return (h.get('research') or {}).get('readiness_model')=='quality_v1'
+        tiers=[('Current readiness model, matching timeframe, score and volatility',[h for h in base if same_model(h) and h.get('interval')==interval and same_score(h) and same_vol(h)]),('Current readiness model, same direction',[h for h in base if same_model(h)]),('Earlier/current 30-minute model, matching timeframe and score',[h for h in base if h.get('interval')==interval and same_score(h)]),('Earlier/current 30-minute model, same direction',base)]
+        method,matched=next(((label,rr) for label,rr in tiers if len(rr)>=20),tiers[-1]);n=len(matched);wins=sum(h['status']=='TARGET' for h in matched)
+        result.update(sample=n,wins=wins,method=method+'; descriptive target-before-stop frequency including timeouts; not calibrated',reliability='Limited / baseline transfer' if not method.startswith('Current readiness') else 'Preliminary historical estimate')
         if n>=20:
-            f=wins/n; z=1.96; den=1+z*z/n; center=(f+z*z/(2*n))/den; half=z*math.sqrt(f*(1-f)/n+z*z/(4*n*n))/den
+            f=wins/n;z=1.96;den=1+z*z/n;center=(f+z*z/(2*n))/den;half=z*math.sqrt(f*(1-f)/n+z*z/(4*n*n))/den
             result.update(pct=round(100*f,1),low=round(100*max(0,center-half),1),high=round(100*min(1,center+half),1))
     except Exception:pass
-    s.setdefault('research',{})['win_probability']=result
+    r['win_probability']=result
+
+
+def ready(s,kind):
+    return kind!='crypto' or s.get('research',{}).get('category')=='ENTRY READY'
+
+def pending_item(d,k,iv):
+    s=d['signal'];return {'kind':k,'symbol':d['symbol'],'exchange':d['exchange'],'signal':s,'as_of':d['as_of'],'entry_interval':iv,'management_interval':d.get('management_interval',iv),'warnings':d.get('warnings',[])}
+
+def store_pending(t):
+    with _lock:
+        arr=[p for p in _state.get('pending_entries',[]) if (p['kind'],p['symbol'],p['exchange'])!=(t['kind'],t['symbol'],t['exchange'])];arr.append(copy.deepcopy(t));_state['pending_entries']=arr
+
+def clear_pending(t):
+    with _lock:_state['pending_entries']=[p for p in _state.get('pending_entries',[]) if (p['kind'],p['symbol'],p['exchange'])!=(t['kind'],t['symbol'],t['exchange'])]
 
 
 def occupied_keys():
@@ -127,7 +137,7 @@ def primary_candidate(evaluate,symbol,exchange,kind,interval,include_context=Fal
     raise error
 
 def run(kind,interval,evaluate):
-    update(state='running',results=[],errors=[],rejections={},watchlist=[],started=time.time(),market=kind,interval=interval,progress={})
+    update(state='running',results=[],errors=[],rejections={},watchlist=[],pending_entries=[],started=time.time(),market=kind,interval=interval,progress={})
     try:
         candidates=[]; published=[]; progress={};errors=[]; rejects=Counter(); near=[]; early_pool=[]; occupied=occupied_keys()
         for k in (['crypto','stock'] if kind=='both' else [kind]):
@@ -154,7 +164,7 @@ def run(kind,interval,evaluate):
                 progress[k]['checked']+=1;update(progress=copy.deepcopy(progress),rejections=dict(rejects),watchlist=near[:])
                 time.sleep(.12)
         # Lower estimated friction first; re-fetch quote/context before publication.
-        candidates.sort(key=lambda item:(-item[1]['signal'].get('technical_score',0),item[1]['signal'].get('estimated_round_trip_cost_R',1)))
+        candidates.sort(key=lambda item:(not item[1]['signal'].get('technical_checks',{}).get('Strategy trigger',False),not item[1]['signal'].get('technical_checks',{}).get('Directional candle',False),bool(item[1]['signal'].get('entry_moved',False)),-item[1]['signal'].get('technical_score',0),item[1]['signal'].get('estimated_round_trip_cost_R',1)))
         for k,d in candidates:
             try:
                 iv=d.get('management_interval',interval)
@@ -169,13 +179,18 @@ def run(kind,interval,evaluate):
                 if s['direction']=='WAIT' or s['direction']!=d['signal']['direction']:
                     rejects.update(s.get('failed') or ['Final direction changed or revalidation failed']);continue
                 if any(r['kind']==k and r['symbol']==d['symbol'] and r['exchange']==d['exchange'] and r.get('actual') and r['actual'].get('exit') is None for r in journal.list_rows()):continue
-                attach_probability(s,k,iv);tid=journal.record(k,d['symbol'],d['exchange'],iv,s,fresh['as_of'],publication=status()['started'])
+                attach_probability(s,k,iv)
+                if not ready(s,k):
+                    store_pending(pending_item(fresh,k,iv));continue
+                tid=journal.record(k,d['symbol'],d['exchange'],iv,s,fresh['as_of'],publication=status()['started'])
                 if not tid:continue
+                clear_pending(pending_item(fresh,k,iv))
                 t={'kind':k,'symbol':d['symbol'],'exchange':d['exchange'],'signal':s,'warnings':fresh['warnings'],'as_of':fresh['as_of'],'trade_id':tid,'entry_interval':iv,'management_interval':iv}; published.append(t); update(results=copy.deepcopy(published)); t['notification']=alerts.signal(t); update(results=copy.deepcopy(published),notification=t['notification']);
                 if len(published)>=max(1,min(5,int(os.getenv('SCAN_MAX_SIGNALS','3')))):break
             except Exception:errors.append(d['symbol']+': final verification unavailable')
         open_keys=occupied_keys()
-        early_pool.sort(key=lambda r:-r['technical_score'])
+        pending_keys={(r['symbol'],r['exchange']) for r in status().get('pending_entries',[])}
+        early_pool.sort(key=lambda r:((r['symbol'],r['exchange']) not in pending_keys,-r['technical_score']))
         early_pool=[r for r in early_pool if ('crypto',r['symbol'],r['exchange']) not in open_keys and not any(t['symbol']==r['symbol'] and t['exchange']==r['exchange'] for t in published)][:max(8,min(24,int(os.getenv('EARLY_WATCH_MAX','16'))))]
         update(state='done',errors=errors,finished=time.time(),qualified_before_recheck=len(candidates),rejections=dict(rejects),watchlist=near[:],entry_watch=early_pool,watch_created=time.time(),fast_running=False,fast_status='Watching' if early_pool else 'No early watchlist candidates',fast_checked=0)
     except Exception as e:update(state='error',errors=['Scan interrupted: '+type(e).__name__],finished=time.time())
@@ -204,7 +219,8 @@ def run_watch(pool,evaluate,cap):
         for p in pool:
             if len(status().get('results',[]))>=cap:break
             sym,ex=p['symbol'],p['exchange']
-            if (sym,ex) not in liquid or ('crypto',sym,ex) in occupied_keys():continue
+            if (sym,ex) not in liquid or ('crypto',sym,ex) in occupied_keys():
+                clear_pending({'kind':'crypto','symbol':sym,'exchange':ex});continue
             checked+=1
             try:
                 entry_iv='5min';d=None
@@ -215,16 +231,25 @@ def run_watch(pool,evaluate,cap):
                     except Exception:pass
                 if d is None:d=evaluate(sym,ex,'crypto','15min',record=False,include_context=False,entry_interval='5min')
                 sig=d['signal'];timing_gate(sig,'crypto')
-                if sig['direction']=='WAIT':waiting+=1;continue
-                fresh=evaluate(sym,ex,'crypto','15min',record=False,include_context=True,entry_interval=entry_iv)
+                if sig['direction']=='WAIT':
+                    entry_iv='5min';d=primary_candidate(evaluate,sym,ex,'crypto','5min');sig=d['signal']
+                    if sig['direction']=='WAIT':
+                        clear_pending({'kind':'crypto','symbol':sym,'exchange':ex});waiting+=1;continue
+                    manage=d.get('management_interval','5min');entry_iv=d.get('entry_interval',manage);fresh=evaluate(sym,ex,'crypto',manage,record=False,include_context=True)
+                else:
+                    manage='15min';fresh=evaluate(sym,ex,'crypto',manage,record=False,include_context=True,entry_interval=entry_iv)
                 sig2=fresh['signal'];timing_gate(sig2,'crypto')
-                if sig2['direction']=='WAIT' or sig2['direction']!=sig['direction']:waiting+=1;continue
+                if sig2['direction']=='WAIT' or sig2['direction']!=sig['direction']:
+                    clear_pending({'kind':'crypto','symbol':sym,'exchange':ex});waiting+=1;continue
                 if ('crypto',sym,ex) in occupied_keys():continue
                 if any(t['symbol']==sym and t['exchange']==ex for t in status().get('results',[])):continue
-                attach_probability(sig2,'crypto','15min',entry_interval=entry_iv)
-                tid=journal.record('crypto',sym,ex,'15min',sig2,fresh['as_of'],publication=status()['started'])
+                attach_probability(sig2,'crypto',manage,entry_interval=entry_iv)
+                if not ready(sig2,'crypto'):
+                    store_pending(pending_item(fresh,'crypto',entry_iv));waiting+=1;continue
+                clear_pending(pending_item(fresh,'crypto',entry_iv))
+                tid=journal.record('crypto',sym,ex,manage,sig2,fresh['as_of'],publication=status()['started'])
                 if not tid:continue
-                t={'kind':'crypto','symbol':sym,'exchange':ex,'signal':sig2,'warnings':fresh['warnings'],'as_of':fresh['as_of'],'trade_id':tid,'entry_interval':entry_iv,'management_interval':'15min'}
+                t={'kind':'crypto','symbol':sym,'exchange':ex,'signal':sig2,'warnings':fresh['warnings'],'as_of':fresh['as_of'],'trade_id':tid,'entry_interval':entry_iv,'management_interval':manage}
                 # Publish immediately rather than waiting for all watchlist instruments.
                 with _lock:
                     _state['results'].append(copy.deepcopy(t));_state['finished']=time.time()
