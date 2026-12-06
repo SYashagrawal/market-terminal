@@ -25,7 +25,7 @@ def record(kind,symbol,exchange,interval,s,stamp,publication=None):
             r=json.loads(x[0]);
             if (r['kind'],r['symbol'],r['exchange'])==(kind,symbol,exchange) and r.get('actual') and r['actual'].get('exit') is None:return None
             if publication is None and (r['kind'],r['symbol'],r['exchange'],r['interval'])==(kind,symbol,exchange,interval) and r['status'] in ('PENDING','OPEN') and not r.get('actual'):return r['id']
-        new_quote_sim=kind=='crypto' and (s.get('research') or {}).get('model_version')=='entry_quote_v1' and s.get('entry_quote_at') is not None
+        new_quote_sim=kind=='crypto' and (s.get('research') or {}).get('model_version') in ('entry_quote_v1','short_duration_v2') and s.get('entry_quote_at') is not None
         save(c,dict(id=key,simulation_interval='1min' if new_quote_sim else interval,simulation_method='Quote estimate, completed one-minute candles; ambiguous entry minute excluded' if new_quote_sim else 'Original candle entry touch',kind=kind,symbol=symbol,exchange=exchange,interval=interval,created=time.time(),as_of=stamp,direction=s['direction'],entry=s['entry'],stop=s['stop'],target=s['target'],status='OPEN' if new_quote_sim else 'PENDING',result_R=None,actual=None,last_checked=None,research=s.get("research",{}),technical_score=s.get("technical_score"),technical_checks=s.get("technical_checks",{}),strategy=s.get("strategy"),trend_alignment=s.get("trend_alignment"),estimated_round_trip_cost_R=s.get("estimated_round_trip_cost_R")))
     return key
 def advance(kind,symbol,exchange,interval,d,seconds):
@@ -48,8 +48,9 @@ def advance(kind,symbol,exchange,interval,d,seconds):
                     continue
                 if quote_sim and r['last_checked'] is not None and ts>r['last_checked']+.001:r['status']='DATA_GAP';break
                 r['last_checked']=ts+seconds
-                horizon=24*{'5min':300,'15min':900,'1h':3600,'1day':86400}.get(r['interval'],seconds) if quote_sim else seconds*24
-                if ts>=r['created']+horizon:
+                short_horizon=quote_sim and r.get('research',{}).get('model_version')=='short_duration_v2'
+                horizon=1800 if short_horizon else 24*{'5min':300,'15min':900,'1h':3600,'1day':86400}.get(r['interval'],seconds) if quote_sim else seconds*24
+                if (ts+seconds>r['created']+horizon if short_horizon else ts>=r['created']+horizon):
                     r['status']='EXPIRED' if r['status']=='PENDING' else 'TIMEOUT';break
                 if r['status']=='PENDING':
                     if not b.low<=r['entry']<=b.high:continue
