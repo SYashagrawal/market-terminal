@@ -11,8 +11,9 @@ class ScannerTests(unittest.TestCase):
     def test_cost_and_funding(self):
         def signal():return {'direction':'LONG','entry':100,'stop':98,'target':106,'votes':{'trend':True}}
         s=signal();scanner.extra_gates(s,{'bid':99.99,'ask':100.01,'funding_rate':'0.01'},'crypto');self.assertEqual(s['direction'],'LONG')
-        s=signal();scanner.extra_gates(s,{'bid':99.99,'ask':100.01,'funding_rate':'0.2'},'crypto');self.assertEqual(s['direction'],'WAIT')
-        s=signal();scanner.extra_gates(s,{'bid':99.99,'ask':100.01,'funding_rate':'invalid'},'crypto');self.assertEqual(s['direction'],'WAIT')
+        # Funding is advisory for crypto: extreme adverse funding fails its gate (direction kept); missing/invalid funding is only a note.
+        s=signal();scanner.extra_gates(s,{'bid':99.99,'ask':100.01,'funding_rate':'0.2'},'crypto');self.assertFalse(s['votes']['Funding not excessively adverse'])
+        s=signal();scanner.extra_gates(s,{'bid':99.99,'ask':100.01,'funding_rate':'invalid'},'crypto');self.assertTrue(s['votes']['Funding not excessively adverse']);self.assertIn('funding_note',s)
     def test_prefilter(self):
         rows=[{'symbol':'BTCUSD','exchange':'DELTA'},{'symbol':'ETHUSD','exchange':'DELTA'}]
         ticks=[{'symbol':'BTCUSD','quotes':{'best_bid':'100','best_ask':'100.01'},'turnover_usd':1000000,'timestamp':time.time()},{'symbol':'ETHUSD','quotes':{'best_bid':'100','best_ask':'110'},'turnover_usd':1000000,'timestamp':time.time()}]
