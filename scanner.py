@@ -6,6 +6,7 @@ from collections import Counter
 import alerts
 import upstox_data as up
 from fastapi import HTTPException
+from research_plus import cached_micro,ingest_tickers
 
 def num(x):
     try:
@@ -20,23 +21,25 @@ def extra_gates(s,q,kind):
     cost_bps=num(os.getenv('SCAN_ROUND_TRIP_BPS','20'))
     cost=entry*max(0,cost_bps)/10000+(ask-bid)
     gates={'Trading friction within risk limit':0<=cost<= (.60 if kind=='crypto' else .30)*risk,
-           'Executable entry within 0.5R':abs((ask if side==1 else bid)-entry)<=.5*risk}
+           'Executable entry within 0.5R':abs((ask if side==1 else bid)-s.get('entry_reference',entry))<=.5*risk}
     if kind=='crypto':
         raw=q.get('funding_rate')
         try: funding=float(raw)
         except (TypeError,ValueError): funding=float('nan')
-        # Delta funding field is percentage points; reject expensive crowded side.
+        # Delta funding field is percentage points; flag expensive crowded side.
         gates['Funding not excessively adverse']=math.isfinite(funding) and funding*side<=.05
-    s['votes'].update(gates);s['failed']=[k for k,v in s['votes'].items() if not v];s['score']=s.get('technical_score',sum(s['votes'].values()));s.setdefault('hard_checks',{}).update(gates)
+    s['votes'].update(gates);s['failed']=[k for k,v in s['votes'].items() if not v];s['score']=s.get('technical_score',sum(s['votes'].values()));s.setdefault('advisory_checks' if kind=='crypto' else 'hard_checks',{}).update(gates)
     s['estimated_round_trip_cost_R']=cost/risk
     s['net_reward_risk']=(3-cost/risk)/(1+cost/risk)
     if kind=='crypto' and cost/risk>.30:s['cost_warning']='Estimated costs exceed 30% of stop risk; review net reward/risk before entry.'
-    if not all(gates.values()):s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None)
+    if kind!='crypto' and not all(gates.values()):s.update(direction='WAIT',entry=None,stop=None,target=None,risk_reward=None)
 
 def prefilter(kind):
     rows=catalog(kind,int(time.time()/3600)); eligible=[]; missing=0
     if kind=='crypto':
         data=get(DELTA+'/tickers',{'contract_types':'perpetual_futures'})['result']; quotes={r['symbol']:r for r in data}
+        try:ingest_tickers(quotes,[r['symbol'] for r in rows])
+        except Exception:pass
     elif up.enabled():
         quotes=up.quotes(rows)
     else:
@@ -54,7 +57,7 @@ def prefilter(kind):
             else:
                 import pandas as pd
                 bid=num(q['depth']['buy'][0]['price']);ask=num(q['depth']['sell'][0]['price']);turnover=num(q.get('volume'))*num(q.get('last_price'));t=pd.Timestamp(q['timestamp']);stamp=(t.tz_localize('Asia/Kolkata') if t.tzinfo is None else t).timestamp()
-            if not (0<bid<=ask and 0<=time.time()-stamp<=90 and (ask-bid)/((ask+bid)/2)<=.0015 and turnover>=(100000 if kind=='crypto' else 10000000)):continue
+            if not (0<bid<=ask and 0<=time.time()-stamp<=90 and (kind=='crypto' or (ask-bid)/((ask+bid)/2)<=.0015) and turnover>=(100000 if kind=='crypto' else 10000000)):continue
             eligible.append((turnover,p))
         except (KeyError,TypeError,ValueError,IndexError):missing+=1
     eligible.sort(key=lambda x:-x[0]);return rows,eligible,missing
@@ -89,7 +92,10 @@ def attach_probability(s,kind,interval,entry_interval=None):
         matches={}
         for h in journal.list_rows():
             hr=h.get('research') or {}; hc=h.get('technical_checks') or {}
+            if r.get('model_version')!=hr.get('model_version'):continue
             if h.get('status') not in ('TARGET','STOP') or h.get('kind')!=kind or h.get('direction')!=s.get('direction') or h.get('interval')!=interval:continue
+            if hr.get('entry_timing')!=r.get('entry_timing') or hr.get('market_regime')!=r.get('market_regime'):continue
+            if r.get('model_version') and (r.get('quality_score') is None or hr.get('quality_score') is None or abs(r['quality_score']-hr['quality_score'])>15):continue
             if hr.get('probability_entry_interval')!=r['probability_entry_interval'] or bucket(hr.get('volatility'))!=bucket(vol) or hr.get('btc_trend')!=btc:continue
             if h.get('technical_score') is None or abs(h['technical_score']-s['technical_score'])>1 or h.get('trend_alignment')!=s.get('trend_alignment'):continue
             keys=('Momentum aligned or improving','Strategy trigger','Room to target')
@@ -149,7 +155,7 @@ def run(kind,interval,evaluate):
             except Exception:errors.append(d['symbol']+': final verification unavailable')
         open_keys=occupied_keys()
         early_pool.sort(key=lambda r:-r['technical_score'])
-        early_pool=[r for r in early_pool if ('crypto',r['symbol'],r['exchange']) not in open_keys and not any(t['symbol']==r['symbol'] and t['exchange']==r['exchange'] for t in published)][:8]
+        early_pool=[r for r in early_pool if ('crypto',r['symbol'],r['exchange']) not in open_keys and not any(t['symbol']==r['symbol'] and t['exchange']==r['exchange'] for t in published)][:max(8,min(24,int(os.getenv('EARLY_WATCH_MAX','16'))))]
         update(state='done',errors=errors,finished=time.time(),qualified_before_recheck=len(candidates),rejections=dict(rejects),watchlist=near[:],entry_watch=early_pool,watch_created=time.time(),fast_running=False,fast_status='Watching' if early_pool else 'No early watchlist candidates',fast_checked=0)
     except Exception as e:update(state='error',errors=['Scan interrupted: '+type(e).__name__],finished=time.time())
 
@@ -182,16 +188,20 @@ def run_watch(pool,evaluate,cap):
             try:
                 d=evaluate(sym,ex,'crypto','15min',record=False,include_context=False,entry_interval='5min')
                 sig=d['signal'];timing_gate(sig,'crypto')
+                entry_iv='5min'
+                if sig['direction']=='WAIT' and cached_micro(sym,ex):
+                    entry_iv='1min'
+                    d=evaluate(sym,ex,'crypto','15min',record=False,include_context=False,entry_interval=entry_iv);sig=d['signal']
                 if sig['direction']=='WAIT':waiting+=1;continue
-                fresh=evaluate(sym,ex,'crypto','15min',record=False,include_context=True,entry_interval='5min')
+                fresh=evaluate(sym,ex,'crypto','15min',record=False,include_context=True,entry_interval=entry_iv)
                 sig2=fresh['signal'];timing_gate(sig2,'crypto')
                 if sig2['direction']=='WAIT' or sig2['direction']!=sig['direction']:waiting+=1;continue
                 if ('crypto',sym,ex) in occupied_keys():continue
                 if any(t['symbol']==sym and t['exchange']==ex for t in status().get('results',[])):continue
-                attach_probability(sig2,'crypto','15min',entry_interval='5min')
+                attach_probability(sig2,'crypto','15min',entry_interval=entry_iv)
                 tid=journal.record('crypto',sym,ex,'15min',sig2,fresh['as_of'],publication=status()['started'])
                 if not tid:continue
-                t={'kind':'crypto','symbol':sym,'exchange':ex,'signal':sig2,'warnings':fresh['warnings'],'as_of':fresh['as_of'],'trade_id':tid,'entry_interval':'5min','management_interval':'15min'}
+                t={'kind':'crypto','symbol':sym,'exchange':ex,'signal':sig2,'warnings':fresh['warnings'],'as_of':fresh['as_of'],'trade_id':tid,'entry_interval':entry_iv,'management_interval':'15min'}
                 # Publish immediately rather than waiting for all watchlist instruments.
                 with _lock:
                     _state['results'].append(copy.deepcopy(t));_state['finished']=time.time()
