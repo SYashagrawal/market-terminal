@@ -93,7 +93,7 @@ def attach_probability(s,kind,interval,entry_interval=None):
         for h in journal.list_rows():
             hr=h.get('research') or {}; hc=h.get('technical_checks') or {}
             if r.get('model_version')!=hr.get('model_version'):continue
-            if h.get('status') not in ('TARGET','STOP') or h.get('kind')!=kind or h.get('direction')!=s.get('direction') or h.get('interval')!=interval:continue
+            if h.get('status') not in (('TARGET','STOP','TIMEOUT') if r.get('model_version')=='short_duration_v2' else ('TARGET','STOP')) or h.get('kind')!=kind or h.get('direction')!=s.get('direction') or h.get('interval')!=interval:continue
             if hr.get('entry_timing')!=r.get('entry_timing') or hr.get('market_regime')!=r.get('market_regime'):continue
             if r.get('model_version') and (r.get('quality_score') is None or hr.get('quality_score') is None or abs(r['quality_score']-hr['quality_score'])>15):continue
             if hr.get('probability_entry_interval')!=r['probability_entry_interval'] or bucket(hr.get('volatility'))!=bucket(vol) or hr.get('btc_trend')!=btc:continue
@@ -102,7 +102,7 @@ def attach_probability(s,kind,interval,entry_interval=None):
             if any(k not in hc or k not in checks or hc[k]!=checks[k] for k in keys):continue
             key=(h['symbol'],h['exchange'],h['as_of'],h['direction'])
             if key not in matches or h['created']<matches[key]['created']:matches[key]=h
-        n=len(matches); wins=sum(h['status']=='TARGET' for h in matches.values());result.update(sample=n,wins=wins)
+        n=len(matches); wins=sum(h['status']=='TARGET' for h in matches.values());result.update(sample=n,wins=wins,method='Historical target before stop within approximately 30 minutes; timeouts count as no target; not calibrated' if r.get('model_version')=='short_duration_v2' else result['method'])
         if n>=20:
             f=wins/n; z=1.96; den=1+z*z/n; center=(f+z*z/(2*n))/den; half=z*math.sqrt(f*(1-f)/n+z*z/(4*n*n))/den
             result.update(pct=round(100*f,1),low=round(100*max(0,center-half),1),high=round(100*min(1,center+half),1))
@@ -112,6 +112,19 @@ def attach_probability(s,kind,interval,entry_interval=None):
 
 def occupied_keys():
     return {(r['kind'],r['symbol'],r['exchange']) for r in journal.list_rows() if r.get('actual') and r['actual'].get('exit') is None}
+
+def primary_candidate(evaluate,symbol,exchange,kind,interval,include_context=False):
+    """5-minute primary, 15-minute fallback; optional failure cannot erase baseline."""
+    choices=('5min','15min') if kind=='crypto' and interval in ('5min','15min') else (interval,)
+    last=None; error=None
+    for iv in choices:
+        try:
+            d=evaluate(symbol,exchange,kind,iv,record=False,include_context=include_context)
+            if d['signal']['direction']!='WAIT':return d
+            if last is None or d['signal'].get('technical_score',0)>last['signal'].get('technical_score',0):last=d
+        except Exception as exc:error=exc
+    if last is not None:return last
+    raise error
 
 def run(kind,interval,evaluate):
     update(state='running',results=[],errors=[],rejections={},watchlist=[],started=time.time(),market=kind,interval=interval,progress={})
@@ -130,9 +143,9 @@ def run(kind,interval,evaluate):
             progress[k]={'catalog':len(rows),'missing_quotes':missing,'liquid':len(eligible),'deep_scan_planned':len(chosen),'checked':0,'failed':0,'eligible_unoccupied':available};update(progress=copy.deepcopy(progress),errors=errors[:])
             for p in chosen:
                 try:
-                    d=evaluate(p['symbol'],p['exchange'],k,interval,record=False,include_context=False)
+                    d=primary_candidate(evaluate,p['symbol'],p['exchange'],k,interval)
                     sig=d['signal']; timing_gate(sig,k)
-                    if k=='crypto' and interval=='15min' and sig.get('technical_score',0)>=5:
+                    if k=='crypto' and interval in ('5min','15min') and sig.get('technical_score',0)>=5:
                         early_pool.append({'symbol':p['symbol'],'exchange':p['exchange'],'technical_score':sig['technical_score']})
                     if sig['direction']!='WAIT':candidates.append((k,d))
                     else:
@@ -144,13 +157,21 @@ def run(kind,interval,evaluate):
         candidates.sort(key=lambda item:(-item[1]['signal'].get('technical_score',0),item[1]['signal'].get('estimated_round_trip_cost_R',1)))
         for k,d in candidates:
             try:
-                fresh=evaluate(d['symbol'],d['exchange'],k,interval,record=False,include_context=True);s=fresh['signal']; timing_gate(s,k)
+                iv=d.get('management_interval',interval)
+                try:
+                    fresh=evaluate(d['symbol'],d['exchange'],k,iv,record=False,include_context=True)
+                except Exception:
+                    if k!='crypto' or iv!='5min':raise
+                    iv='15min';fresh=evaluate(d['symbol'],d['exchange'],k,iv,record=False,include_context=True)
+                s=fresh['signal']; timing_gate(s,k)
+                if k=='crypto' and iv=='5min' and s['direction']=='WAIT':
+                    fresh=evaluate(d['symbol'],d['exchange'],k,'15min',record=False,include_context=True);s=fresh['signal'];iv='15min'
                 if s['direction']=='WAIT' or s['direction']!=d['signal']['direction']:
                     rejects.update(s.get('failed') or ['Final direction changed or revalidation failed']);continue
                 if any(r['kind']==k and r['symbol']==d['symbol'] and r['exchange']==d['exchange'] and r.get('actual') and r['actual'].get('exit') is None for r in journal.list_rows()):continue
-                attach_probability(s,k,interval);tid=journal.record(k,d['symbol'],d['exchange'],interval,s,fresh['as_of'],publication=status()['started'])
+                attach_probability(s,k,iv);tid=journal.record(k,d['symbol'],d['exchange'],iv,s,fresh['as_of'],publication=status()['started'])
                 if not tid:continue
-                t={'kind':k,'symbol':d['symbol'],'exchange':d['exchange'],'signal':s,'warnings':fresh['warnings'],'as_of':fresh['as_of'],'trade_id':tid,'entry_interval':interval,'management_interval':interval}; published.append(t); update(results=copy.deepcopy(published)); t['notification']=alerts.signal(t); update(results=copy.deepcopy(published),notification=t['notification']);
+                t={'kind':k,'symbol':d['symbol'],'exchange':d['exchange'],'signal':s,'warnings':fresh['warnings'],'as_of':fresh['as_of'],'trade_id':tid,'entry_interval':iv,'management_interval':iv}; published.append(t); update(results=copy.deepcopy(published)); t['notification']=alerts.signal(t); update(results=copy.deepcopy(published),notification=t['notification']);
                 if len(published)>=max(1,min(5,int(os.getenv('SCAN_MAX_SIGNALS','3')))):break
             except Exception:errors.append(d['symbol']+': final verification unavailable')
         open_keys=occupied_keys()
@@ -162,7 +183,7 @@ def run(kind,interval,evaluate):
 
 def start_watch(kind,interval,evaluate):
     """Recheck a bounded watchlist between full scans, never concurrently."""
-    if kind not in ('crypto','both') or interval!='15min':return False
+    if kind not in ('crypto','both') or interval not in ('5min','15min'):return False
     with _lock:
         if (_state.get('state')!='done' or _state.get('fast_running') or
             _state.get('market')!=kind or _state.get('interval')!=interval or
@@ -186,12 +207,14 @@ def run_watch(pool,evaluate,cap):
             if (sym,ex) not in liquid or ('crypto',sym,ex) in occupied_keys():continue
             checked+=1
             try:
-                d=evaluate(sym,ex,'crypto','15min',record=False,include_context=False,entry_interval='5min')
+                entry_iv='5min';d=None
+                if cached_micro(sym,ex):
+                    try:
+                        micro=evaluate(sym,ex,'crypto','15min',record=False,include_context=False,entry_interval='1min')
+                        if micro['signal']['direction']!='WAIT':d=micro;entry_iv='1min'
+                    except Exception:pass
+                if d is None:d=evaluate(sym,ex,'crypto','15min',record=False,include_context=False,entry_interval='5min')
                 sig=d['signal'];timing_gate(sig,'crypto')
-                entry_iv='5min'
-                if sig['direction']=='WAIT' and cached_micro(sym,ex):
-                    entry_iv='1min'
-                    d=evaluate(sym,ex,'crypto','15min',record=False,include_context=False,entry_interval=entry_iv);sig=d['signal']
                 if sig['direction']=='WAIT':waiting+=1;continue
                 fresh=evaluate(sym,ex,'crypto','15min',record=False,include_context=True,entry_interval=entry_iv)
                 sig2=fresh['signal'];timing_gate(sig2,'crypto')
