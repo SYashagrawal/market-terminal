@@ -10,6 +10,7 @@ import journal
 import intelligence
 from strategy import features,decide,simulate
 from research_plus import entry_plan, enrich, optional_frames
+import entry_quality
 from pydantic import BaseModel,Field
 app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None); security=HTTPBasic()
 def auth(c:HTTPBasicCredentials=Depends(security)):
@@ -190,6 +191,10 @@ def evaluate(symbol,exchange,kind,interval,record=True,include_context=True,entr
         if r['quote_age_seconds']>15:r.setdefault('warnings',[]).append('Quote aged during analysis — revalidate before entry')
         if r['quote_age_seconds']>15 or s.get('entry_moved') or s.get('entry_spread_pct',0)>.15 or any(not v for v in s.get('advisory_checks',{}).values()):
             r.update(category='PREPARE ENTRY',recommendation='Not recommended for immediate entry — qualified for review')
+        try:
+            entry_quality.assess(s,d,analysis_interval,{**frames, '15min' if interval=='5min' else '1h':hi})
+        except Exception:
+            r.update(category='PREPARE ENTRY',recommendation='Wait — entry assessment unavailable',readiness_reasons=['Entry assessment unavailable'])
         warnings.extend(w for w in r.get('warnings',[]) if w not in warnings)
     trade_id=None
     if record:
