@@ -1,4 +1,4 @@
-import os,sqlite3,json,time,hashlib
+import os,sqlite3,json,time,hashlib,threading
 from contextlib import contextmanager
 import pandas as pd
 @contextmanager
@@ -25,21 +25,31 @@ def record(kind,symbol,exchange,interval,s,stamp,publication=None):
             r=json.loads(x[0]);
             if (r['kind'],r['symbol'],r['exchange'])==(kind,symbol,exchange) and r.get('actual') and r['actual'].get('exit') is None:return None
             if publication is None and (r['kind'],r['symbol'],r['exchange'],r['interval'])==(kind,symbol,exchange,interval) and r['status'] in ('PENDING','OPEN') and not r.get('actual'):return r['id']
-        save(c,dict(id=key,kind=kind,symbol=symbol,exchange=exchange,interval=interval,created=time.time(),as_of=stamp,direction=s['direction'],entry=s['entry'],stop=s['stop'],target=s['target'],status='PENDING',result_R=None,actual=None,last_checked=None,research=s.get("research",{}),technical_score=s.get("technical_score"),technical_checks=s.get("technical_checks",{}),strategy=s.get("strategy"),trend_alignment=s.get("trend_alignment"),estimated_round_trip_cost_R=s.get("estimated_round_trip_cost_R")))
+        new_quote_sim=kind=='crypto' and (s.get('research') or {}).get('model_version')=='entry_quote_v1' and s.get('entry_quote_at') is not None
+        save(c,dict(id=key,simulation_interval='1min' if new_quote_sim else interval,simulation_method='Quote estimate, completed one-minute candles; ambiguous entry minute excluded' if new_quote_sim else 'Original candle entry touch',kind=kind,symbol=symbol,exchange=exchange,interval=interval,created=time.time(),as_of=stamp,direction=s['direction'],entry=s['entry'],stop=s['stop'],target=s['target'],status='OPEN' if new_quote_sim else 'PENDING',result_R=None,actual=None,last_checked=None,research=s.get("research",{}),technical_score=s.get("technical_score"),technical_checks=s.get("technical_checks",{}),strategy=s.get("strategy"),trend_alignment=s.get("trend_alignment"),estimated_round_trip_cost_R=s.get("estimated_round_trip_cost_R")))
     return key
 def advance(kind,symbol,exchange,interval,d,seconds):
     with db() as c:
         c.execute('BEGIN IMMEDIATE')
         for x in list(c.execute('SELECT payload FROM journal')):
             r=json.loads(x[0]);
-            if (r['kind'],r['symbol'],r['exchange'],r['interval'])!=(kind,symbol,exchange,interval) or r['status'] not in ('PENDING','OPEN'):continue
+            if (r['kind'],r['symbol'],r['exchange'],r.get('simulation_interval',r['interval']))!=(kind,symbol,exchange,interval) or r['status'] not in ('PENDING','OPEN'):continue
             start=max(r['created'],r['last_checked'] or 0)
-            if len(d) and d.datetime.iloc[0].timestamp()>start+seconds*2 and kind=='crypto':r['status']='DATA_GAP';save(c,r);continue
+            quote_sim=r.get('simulation_interval')=='1min' and r.get('simulation_method','').startswith('Quote estimate')
+            if len(d) and d.datetime.iloc[0].timestamp()>start+seconds*(1 if quote_sim else 2) and kind=='crypto':r['status']='DATA_GAP';save(c,r);continue
             for b in d.itertuples():
                 ts=b.datetime.timestamp()
-                if ts<start:continue
-                side=1 if r['direction']=='LONG' else -1; risk=abs(r['entry']-r['stop']); r['last_checked']=ts+seconds
-                if ts>r['created']+seconds*24:
+                side=1 if r['direction']=='LONG' else -1; risk=abs(r['entry']-r['stop'])
+                if ts<start:
+                    if quote_sim and r['last_checked'] is None and ts<r['created']<ts+seconds:
+                        # The entry minute includes pre-signal prices. Never infer ordering.
+                        r['last_checked']=ts+seconds
+                        if (b.low<=r['stop'] or b.high>=r['target']) if side==1 else (b.high>=r['stop'] or b.low<=r['target']):r['status']='AMBIGUOUS';break
+                    continue
+                if quote_sim and r['last_checked'] is not None and ts>r['last_checked']+.001:r['status']='DATA_GAP';break
+                r['last_checked']=ts+seconds
+                horizon=24*{'5min':300,'15min':900,'1h':3600,'1day':86400}.get(r['interval'],seconds) if quote_sim else seconds*24
+                if ts>=r['created']+horizon:
                     r['status']='EXPIRED' if r['status']=='PENDING' else 'TIMEOUT';break
                 if r['status']=='PENDING':
                     if not b.low<=r['entry']<=b.high:continue
@@ -48,10 +58,22 @@ def advance(kind,symbol,exchange,interval,d,seconds):
                     if (b.low<=r['stop'] if side==1 else b.high>=r['stop']):r.update(status='STOP',result_R=-1);break
                     if (b.high>=r['target'] if side==1 else b.low<=r['target']):r['status']='AMBIGUOUS';break
                     continue
+                if quote_sim and (b.low<=r['stop'] and b.high>=r['target'] if side==1 else b.high>=r['stop'] and b.low<=r['target']):
+                    r['status']='AMBIGUOUS';break
                 if (b.low<=r['stop'] if side==1 else b.high>=r['stop']):
                     out=min(r['stop'],b.open) if side==1 else max(r['stop'],b.open);r.update(status='STOP',result_R=side*(out-r['entry'])/risk);break
                 if (b.high>=r['target'] if side==1 else b.low<=r['target']):r.update(status='TARGET',result_R=3);break
             save(c,r)
+_refresh_lock=threading.Lock();_group_last={}
+def pending_groups():
+    keys={(r['kind'],r['symbol'],r['exchange'],r.get('simulation_interval',r['interval'])) for r in list_rows() if r['status'] in ('PENDING','OPEN')}
+    with _refresh_lock:
+        for k in list(_group_last):
+            if k not in keys:_group_last.pop(k,None)
+        return sorted(keys,key=lambda k:(_group_last.get(k,0),k))
+def mark_group_checked(k):
+    with _refresh_lock:_group_last[k]=time.time()
+
 def actual(id,entry,exit,notes):
     with db() as c:
         c.execute('BEGIN IMMEDIATE')
